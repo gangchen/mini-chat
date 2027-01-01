@@ -1,0 +1,126 @@
+import Foundation
+
+public enum RPCEvent: Sendable {
+    case notification(String, JSON)
+    case request(JSON, String, JSON)
+    case disconnected(String)
+}
+
+public actor RPCClient {
+    public nonisolated let events: AsyncStream<RPCEvent>
+    private let writer: AsyncStream<RPCEvent>.Continuation
+    private let transport: SocketTransport
+    private var reader: Task<Void, Never>?
+    private var nextID = 0
+    private var stopped = false
+    private var pending: [Int: Pending] = [:]
+    private struct Pending {
+        let reply: CheckedContinuation<JSON, Error>
+        let timeout: Task<Void, Never>
+    }
+
+    public init(transport: SocketTransport) {
+        self.transport = transport
+        let bus = AsyncStream<RPCEvent>.makeStream(bufferingPolicy: .bufferingOldest(2048))
+        events = bus.stream
+        writer = bus.continuation
+    }
+
+    public var isOpen: Bool { !stopped }
+
+    public func initialize() async throws {
+        reader = Task { [weak self, transport] in
+            do {
+                for try await bytes in transport.messages {
+                    try await self?.receive(bytes)
+                }
+                await self?.stop("Codex 连接已关闭。")
+            } catch {
+                await self?.stop(error.localizedDescription)
+            }
+        }
+        _ = try await request("initialize", ["clientInfo": [
+            "name": "mini_chat", "title": "Mini Chat", "version": "0.3"
+        ]])
+        try await write(["method": "initialized", "params": [:]])
+    }
+
+    public func request(_ method: String, _ params: JSON = [:]) async throws -> JSON {
+        guard !stopped else { throw ClientError.connection("Codex 连接已关闭。") }
+        nextID += 1
+        let id = nextID
+        let message: JSON = ["id": .integer(id), "method": .string(method), "params": params]
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { reply in
+                if Task.isCancelled { reply.resume(throwing: CancellationError()); return }
+                let timeout = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                    await self?.fail(id, ClientError.timeout(method))
+                }
+                pending[id] = Pending(reply: reply, timeout: timeout)
+                Task { [weak self] in
+                    guard let self else { return }
+                    do { try await self.write(message) }
+                    catch { await self.fail(id, error) }
+                }
+            }
+        } onCancel: {
+            Task { await self.fail(id, CancellationError()) }
+        }
+    }
+
+    public func reply(id: JSON, result: JSON) async throws {
+        try await write(["id": id, "result": result])
+    }
+
+    public func declineUnsupported(id: JSON) async throws {
+        try await write(["id": id, "error": ["code": -32601, "message": "Unsupported client request"]])
+    }
+
+    public func close() { stop("连接已关闭。") }
+
+    private func write(_ value: JSON) async throws {
+        guard !stopped else { throw ClientError.connection("Codex 连接已关闭。") }
+        let bytes = try JSONEncoder().encode(value)
+        do { try await transport.send(bytes) }
+        catch let error as ClientError { throw error }
+        catch { throw ClientError.connection(error.localizedDescription) }
+    }
+
+    private func receive(_ bytes: Data) throws {
+        let message = try JSONDecoder().decode(JSON.self, from: bytes)
+        if let method = message["method"].string {
+            let id = message["id"]
+            let event: RPCEvent = id == .null
+                ? .notification(method, message["params"])
+                : .request(id, method, message["params"])
+            if case .dropped = writer.yield(event) {
+                stop("Codex 事件队列已满，正在重新同步。")
+            }
+        } else if let id = message["id"].integer {
+            if let error = message["error"].object {
+                fail(id, ClientError.remote(error["code"]?.integer ?? -1, error["message"]?.string ?? "Codex 请求失败。"))
+            } else if let request = pending.removeValue(forKey: id) {
+                request.timeout.cancel()
+                request.reply.resume(returning: message["result"])
+            }
+        }
+    }
+
+    private func fail(_ id: Int, _ error: Error) {
+        guard let request = pending.removeValue(forKey: id) else { return }
+        request.timeout.cancel()
+        request.reply.resume(throwing: error)
+    }
+
+    private func stop(_ reason: String) {
+        guard !stopped else { return }
+        stopped = true
+        reader?.cancel()
+        reader = nil
+        transport.close()
+        for id in Array(pending.keys) { fail(id, ClientError.connection(reason)) }
+        writer.yield(.disconnected(reason))
+        writer.finish()
+    }
+}
