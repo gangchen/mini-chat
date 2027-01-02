@@ -7,7 +7,7 @@ struct MiniChatApp: App {
     var body: some Scene {
         Window("Mini Chat", id: "main") { WorkspaceWindow() }
             .defaultSize(width: 1100, height: 730)
-            .windowStyle(.hiddenTitleBar)
+            .windowToolbarStyle(.unifiedCompact(showsTitle: false))
     }
 }
 
@@ -47,12 +47,29 @@ private struct WorkspaceWindow: View {
             }
         }
         .frame(minWidth: 760, minHeight: 490)
+        .searchable(text: $ui.search, placement: .toolbar, prompt: "搜索已加载的对话")
+        .onChange(of: ui.search) { _, search in
+            if !search.isEmpty, !state.sidebarVisible { state.setSidebarVisible(true) }
+        }
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .navigation) {
                 Button(action: editHost) {
-                    Label(state.online ? "Mac mini" : "连接", systemImage: state.online ? "desktopcomputer" : "link")
+                    HStack(spacing: 5) {
+                        Circle().fill(state.online ? Color.green : Color.secondary).frame(width: 7, height: 7)
+                        Text(state.online ? "Mac mini" : connectionStatus).lineLimit(1)
+                    }
+                    .font(.subheadline.weight(.medium))
                 }
-                .help("主机与 SSH 设置")
+                .accessibilityLabel("Mac mini，\(connectionStatus)，连接设置")
+                .help("\(connectionStatus) · 主机与 SSH 设置")
+                Button {
+                    state.refresh()
+                    refreshOpenProjects()
+                } label: { Label("刷新会话", systemImage: "arrow.clockwise") }
+                    .labelStyle(.iconOnly)
+                    .help("刷新会话").disabled(!state.online || state.busy)
+            }
+            ToolbarItemGroup(placement: .primaryAction) {
                 Button { ui.showsQuota.toggle() } label: {
                     Text((state.quota.primary ?? state.quota.secondary).map { "剩余 \($0.remainingPercent)%" } ?? "额度 —")
                         .monospacedDigit()
@@ -62,15 +79,21 @@ private struct WorkspaceWindow: View {
                 Menu {
                     Button("新建分屏对话") { state.newChat(split: true) }
                         .disabled(!state.online || state.busy || !state.layout.canOpenSplit)
+                    if let focusedProject {
+                        Button("在当前项目新建分屏对话") { state.newChat(in: focusedProject, split: true) }
+                            .disabled(!state.online || state.busy || !state.layout.canOpenSplit)
+                    }
                     if let focused = state.layout.focusedPaneID {
                         Button("关闭当前分屏") { state.closePane(focused) }.disabled(state.layout.panes.count < 2)
                     }
                 } label: {
                     Label("分屏", systemImage: "rectangle.split.2x1")
                 }
+                .labelStyle(.iconOnly).help("分屏")
                 Button { state.setInspectorVisible(!state.inspectorVisible) } label: {
                     Label("检查器", systemImage: "sidebar.right")
                 }
+                .labelStyle(.iconOnly).help("显示或隐藏检查器")
             }
         }
         .sheet(item: $ui.sheet) { sheet in
@@ -104,24 +127,20 @@ private struct WorkspaceWindow: View {
         }
         .onAppear { state.connectOnLaunch() }
         .onDisappear { state.disconnect() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            state.reconnectOnActivation()
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+            state.reconnectOnActivation()
+        }
     }
 
     private var sidebar: some View {
         VStack(spacing: 0) {
-            HStack {
-                HStack(spacing: 6) {
-                    Circle().fill(state.online ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                    Text(connectionStatus).font(.subheadline.weight(.medium))
-                }
-                Spacer()
-                Button {
-                    state.refresh()
-                    refreshOpenProjects()
-                } label: { Image(systemName: "arrow.clockwise") }
-                    .help("刷新会话").disabled(!state.online || state.busy)
+            if let error = state.threadListIssue {
+                Text("对话列表暂未同步").font(.caption).foregroundStyle(.secondary)
+                    .help(error).padding(.horizontal, 12).padding(.vertical, 6)
             }
-            .padding(12)
-            Divider()
             List {
                 if !state.projects.isEmpty {
                     Section("项目") {
@@ -130,7 +149,7 @@ private struct WorkspaceWindow: View {
                 }
                 let other = filtered(state.threads.filter { state.project(for: $0.cwd) == nil })
                 if !other.isEmpty || state.nextSession != nil || state.projects.isEmpty {
-                    Section(state.projects.isEmpty ? "对话" : "其他对话") {
+                    Section("对话") {
                         ForEach(other) { threadRow($0, showFolder: true) }
                         if state.nextSession != nil, ui.search.isEmpty {
                             Button("加载更多对话") { state.refresh(append: true) }
@@ -140,13 +159,13 @@ private struct WorkspaceWindow: View {
                 }
             }
             .listStyle(.sidebar)
-            .searchable(text: $ui.search, placement: .sidebar, prompt: "筛选已加载的对话")
             Divider()
             HStack {
                 Button { ui.sheet = .folder } label: { Label("项目", systemImage: "folder.badge.plus") }
                 Spacer()
                 Button { state.newChat() } label: { Label("新对话", systemImage: "square.and.pencil") }
                     .keyboardShortcut("n", modifiers: .command)
+                    .help("新建项目外对话")
             }
             .padding(12)
             .disabled(!state.online || state.busy)
@@ -206,10 +225,9 @@ private struct WorkspaceWindow: View {
                 .help(path)
                 .contextMenu {
                     Button("在此项目新建对话") {
-                        state.chooseProject(path)
                         ui.projectExpansion.set(path, expanded: true)
                         state.loadProject(path)
-                        state.newChat()
+                        state.newChat(in: path)
                     }.disabled(!state.online || state.busy)
                     Button("从列表移除") {
                         ui.projectExpansion.set(path, expanded: false)
@@ -227,7 +245,7 @@ private struct WorkspaceWindow: View {
                     .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(thread.title).lineLimit(2)
-                    if showFolder, !thread.cwd.isEmpty {
+                    if showFolder, !thread.cwd.isEmpty, !HostProfile.isStandaloneConversationDirectory(thread.cwd) {
                         Text(URL(fileURLWithPath: thread.cwd).lastPathComponent)
                             .font(.caption).lineLimit(1).foregroundStyle(.secondary)
                     }
@@ -468,12 +486,13 @@ private struct WorkspaceWindow: View {
 struct TimelineRow: View {
     let item: TimelineItem
     let images: ConversationImageContext
+    let compact: Bool
     private var isCommand: Bool { item.kind == "commandExecution" }
     private var isDialogue: Bool { ["userMessage", "agentMessage", "imageGeneration"].contains(item.kind) }
 
     var body: some View {
         if isDialogue {
-            VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: compact ? 3 : 7) {
                 HStack(spacing: 9) {
                     Text(item.title).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
                     if let timestamp = item.timestamp {
@@ -488,7 +507,7 @@ struct TimelineRow: View {
                     images.preview(item.images[index])
                 }
             }
-            .padding(item.kind == "userMessage" ? 12 : 0)
+            .padding(item.kind == "userMessage" ? (compact ? 7 : 12) : 0)
             .background(item.kind == "userMessage" ? Color.accentColor.opacity(0.08) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 10))
         } else {
@@ -515,7 +534,7 @@ struct TimelineRow: View {
                     }
                 }
             }
-            .padding(9)
+            .padding(compact ? 5 : 9)
             .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
         }
     }

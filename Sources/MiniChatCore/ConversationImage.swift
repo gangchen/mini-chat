@@ -131,7 +131,11 @@ public struct ConversationImage: Equatable, Sendable {
         let data: Data
         switch source {
         case .remote(let path):
+            #if os(macOS)
             data = try await host.fetchConversationImage(path: path, project: project)
+            #else
+            throw ClientError.invalid("请通过对话连接读取远端图片。")
+            #endif
         case .embedded(let base64):
             guard base64.utf8.count <= 12 * 1024 * 1024, let decoded = Data(base64Encoded: base64) else {
                 throw ClientError.invalid("内嵌图片无法读取。")

@@ -22,6 +22,8 @@ enum ComposerPasteboard {
 
 struct ComposerEditor: NSViewRepresentable {
     @Binding var text: String
+    let compact: Bool
+    @Binding var focusRequested: Bool
     let onFocus: () -> Void
     let onSend: () -> Void
     var onAttachments: ([AttachmentSource]) -> Void = { _ in }
@@ -30,6 +32,7 @@ struct ComposerEditor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = InputScrollView()
+        scroll.scrollerStyle = .overlay
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
@@ -68,6 +71,14 @@ struct ComposerEditor: NSViewRepresentable {
         editor.onFocus = onFocus
         editor.onAttachments = onAttachments
         (scroll as? InputScrollView)?.onAttachments = onAttachments
+        if focusRequested {
+            DispatchQueue.main.async { [weak editor] in
+                guard focusRequested, let editor, let window = editor.window else { return }
+                focusRequested = false
+                editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+                window.makeFirstResponder(editor)
+            }
+        }
         if editor.string != text, !editor.hasMarkedText() {
             let selection = editor.selectedRange()
             editor.string = text
@@ -75,6 +86,18 @@ struct ComposerEditor: NSViewRepresentable {
             let start = min(selection.location, length)
             editor.setSelectedRange(NSRange(location: start, length: min(selection.length, length - start)))
         }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        guard compact, let width = proposal.width, width.isFinite,
+              let editor = nsView.documentView as? NSTextView, let font = editor.font else { return nil }
+        let inset = editor.textContainerInset
+        let padding = editor.textContainer?.lineFragmentPadding ?? 0
+        let available = max(1, width - 2 * (inset.width + padding))
+        let sample = text.hasSuffix("\n") ? text + " " : text
+        let bounds = (sample as NSString).boundingRect(with: CGSize(width: available, height: 76),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+        return CGSize(width: width, height: min(76, max(30, ceil(bounds.height) + 2 * inset.height)))
     }
 
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {

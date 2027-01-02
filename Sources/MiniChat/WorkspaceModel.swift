@@ -52,6 +52,7 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var issue: String?
     @Published private(set) var profile: HostProfile
     @Published private(set) var threads: [ThreadSummary] = []
+    @Published private(set) var threadListIssue: String?
     @Published private(set) var conversations: [String: ConversationState] = [:]
     @Published private(set) var layout = ConversationLayout()
     @Published private(set) var sidebarVisible = true
@@ -77,6 +78,7 @@ final class WorkspaceModel: ObservableObject {
     private var tunnel: HostConnection?
     private var rpc: RPCClient?
     private var connectionTask: Task<Void, Never>?
+    private var connectionRequested = false
     private var generation = UUID()
     private var resumed: Set<String> = []
     private var inFlight: Set<String> = []
@@ -104,6 +106,7 @@ final class WorkspaceModel: ObservableObject {
         profile = new
         defaults.set(try? JSONEncoder().encode(new), forKey: profileKey)
         threads = []
+        threadListIssue = nil
         projectPages = [:]
         conversations = [:]
         restoreIssues = [:]
@@ -223,7 +226,7 @@ final class WorkspaceModel: ObservableObject {
         let revisions = statusRevision
         Task {
             do {
-                let data = try await client.request("thread/list",
+                let data = try await client.requestSnapshot("thread/list",
                     ProjectConversations.listRequest(directory: path, cursor: cursor))
                 guard rpc === client, var updated = projectPages[path], updated.request == request else { return }
                 var rows = append ? updated.rows : []
@@ -272,11 +275,15 @@ final class WorkspaceModel: ObservableObject {
         let previous = focusedID
         if layout.panes.count < 2, updated.panes.count > 1 { inspectorVisible = false }
         layout = updated
-        if focusedID != previous, let path = selected?.cwd, !path.isEmpty { cwd = path }
+        if focusedID != previous, let path = selected?.cwd { rememberFolderPickerPath(path) }
         if !restoreIssues.isEmpty {
             restoreIssues = restoreIssues.filter { updated.pane(for: $0.key) != nil }
         }
         saveWorkspace()
+    }
+
+    private func rememberFolderPickerPath(_ path: String) {
+        if !path.isEmpty, !HostProfile.isStandaloneConversationDirectory(path) { cwd = path }
     }
 
     private func show(_ thread: ThreadSummary, split: Bool) {
@@ -289,8 +296,13 @@ final class WorkspaceModel: ObservableObject {
         if !layout.openThreadIDs.isEmpty || defaults.bool(forKey: connectionKey) { connect() }
     }
 
+    func reconnectOnActivation() {
+        if connectionRequested, phase == .offline { connect() }
+    }
+
     func connect() {
         guard connectionTask == nil else { return }
+        connectionRequested = true
         let id = UUID()
         generation = id
         issue = nil
@@ -300,6 +312,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     func disconnect() {
+        connectionRequested = false
         generation = UUID()
         connectionTask?.cancel()
         connectionTask = nil
@@ -389,7 +402,7 @@ final class WorkspaceModel: ObservableObject {
 
     private func restoreWorkspace(_ client: RPCClient) async {
         do { try await loadThreads(client) }
-        catch { if rpc === client, !Task.isCancelled { issue = error.localizedDescription } }
+        catch { if rpc === client, !Task.isCancelled { threadListIssue = error.localizedDescription } }
         guard rpc === client, !Task.isCancelled else { return }
         let visible = layout.openThreadIDs
         await withTaskGroup(of: Void.self) { group in
@@ -405,7 +418,9 @@ final class WorkspaceModel: ObservableObject {
         guard rpc === client, !Task.isCancelled else { return }
         do { try await restore(thread, client: client) }
         catch {
-            if rpc === client, !Task.isCancelled { reportThreadIssue(error, thread: thread) }
+            if rpc === client, !Task.isCancelled, layout.pane(for: thread) != nil {
+                restoreIssues[thread] = error.localizedDescription
+            }
         }
     }
 
@@ -451,8 +466,9 @@ final class WorkspaceModel: ObservableObject {
 
     private func loadThreads(_ client: RPCClient, append: Bool = false) async throws {
         let revisions = statusRevision
-        let data = try await client.request("thread/list", ProjectConversations.listRequest(cursor: append ? nextSession : nil))
+        let data = try await client.requestSnapshot("thread/list", ProjectConversations.listRequest(cursor: append ? nextSession : nil))
         guard rpc === client else { return }
+        threadListIssue = nil
         let rows = (data["data"].array ?? []).compactMap(ThreadSummary.init)
         let listed = Set(rows.map(\.id))
         if !append {
@@ -512,23 +528,23 @@ final class WorkspaceModel: ObservableObject {
         guard let rpc, online else { return }
         if layout.pane(for: thread.id) != nil {
             updateLayout { $0.open(thread.id, inSplit: split) }
-            if conversations[thread.id] == nil { retryPane(thread.id) }
+            if conversations[thread.id] == nil || restoreIssues[thread.id] != nil { retryPane(thread.id) }
             return
         }
         guard !split || layout.canOpenSplit else { return }
         show(thread, split: split)
         guard !busyThreads.contains(thread.id) else { return }
-        perform(rpc, thread: thread.id) { try await self.restore(thread.id, client: rpc) }
+        perform(rpc, thread: thread.id, synchronizesHistory: true) { try await self.restore(thread.id, client: rpc) }
     }
 
     func retryPane(_ thread: String) {
         guard let rpc, online, layout.pane(for: thread) != nil, !busyThreads.contains(thread) else { return }
-        perform(rpc, thread: thread) { try await self.restore(thread, client: rpc) }
+        perform(rpc, thread: thread, synchronizesHistory: true) { try await self.restore(thread, client: rpc) }
     }
 
     private func restore(_ thread: String, client: RPCClient) async throws {
         let revision = statusRevision[thread]
-        let details = try await client.request("thread/read", ["threadId": .string(thread), "includeTurns": false])
+        let details = try await client.requestSnapshot("thread/read", ["threadId": .string(thread), "includeTurns": false])
         guard rpc === client, layout.pane(for: thread) != nil || conversations[thread] != nil else { return }
         guard let summary = ThreadSummary(details["thread"]), summary.id == thread else {
             throw ClientError.invalid("Mac mini 未返回这条对话。")
@@ -536,9 +552,8 @@ final class WorkspaceModel: ObservableObject {
         let merged = saveSummary(summary)
         if conversations[thread] == nil {
             conversations[thread] = ConversationState(thread: merged)
-            if focusedID == thread, !merged.cwd.isEmpty { cwd = merged.cwd }
+            if focusedID == thread { rememberFolderPickerPath(merged.cwd) }
         }
-        restoreIssues.removeValue(forKey: thread)
         if revision == statusRevision[thread] {
             if summary.status == "active" { activity[thread] = activity[thread] ?? "" }
             else { activity.removeValue(forKey: thread) }
@@ -562,7 +577,7 @@ final class WorkspaceModel: ObservableObject {
 
     func loadEarlier(_ thread: String) {
         guard let rpc, online, conversations[thread]?.nextHistory != nil, !busyThreads.contains(thread) else { return }
-        perform(rpc, thread: thread) { try await self.loadHistory(thread, client: rpc, older: true) }
+        perform(rpc, thread: thread, synchronizesHistory: true) { try await self.loadHistory(thread, client: rpc, older: true) }
     }
 
     private func loadHistory(_ thread: String, client: RPCClient, older: Bool = false) async throws {
@@ -571,7 +586,7 @@ final class WorkspaceModel: ObservableObject {
         ]
         if older, let cursor = conversations[thread]?.nextHistory { request["cursor"] = .string(cursor) }
         let revision = statusRevision[thread]
-        let data = try await client.request("thread/turns/list", .object(request))
+        let data = try await client.requestSnapshot("thread/turns/list", .object(request))
         guard rpc === client, var conversation = conversations[thread] else { return }
         let turns = data["data"].array ?? []
         let history = turns.reversed().flatMap { turn in
@@ -609,16 +624,26 @@ final class WorkspaceModel: ObservableObject {
         }
         conversation.nextHistory = data["nextCursor"].string
         conversations[thread] = conversation
+        restoreIssues.removeValue(forKey: thread)
     }
 
-    func newChat(split: Bool = false) {
+    func newChat(in project: String? = nil, split: Bool = false) {
         guard let rpc, online, !busy, !split || layout.canOpenSplit else { return }
-        let directory = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard directory.isEmpty || directory.hasPrefix("/") else { issue = "项目目录必须是 Mac mini 上的绝对路径。"; return }
-        var request: [String: JSON] = ["approvalPolicy": AccessMode.readOnly.approvalPolicy, "sandbox": AccessMode.readOnly.sandbox]
-        if !directory.isEmpty { request["cwd"] = .string(directory) }
+        let host = profile
         perform(rpc) {
-            let reply = try await rpc.request("thread/start", .object(request))
+            guard self.rpc === rpc else { return }
+            let directory: String
+            if let project {
+                guard project.hasPrefix("/") else { throw ClientError.invalid("项目目录必须是 Mac mini 上的绝对路径。") }
+                directory = project
+            } else {
+                directory = try await host.createStandaloneConversationDirectory()
+            }
+            guard self.rpc === rpc else { return }
+            let reply = try await rpc.request("thread/start", [
+                "cwd": .string(directory), "approvalPolicy": AccessMode.readOnly.approvalPolicy,
+                "sandbox": AccessMode.readOnly.sandbox
+            ])
             guard self.rpc === rpc, var thread = ThreadSummary(reply["thread"]) else { return }
             thread.configuredModel = reply["model"].string ?? thread.configuredModel
             thread.configuredEffort = reply["reasoningEffort"].string ?? thread.configuredEffort
@@ -974,8 +999,8 @@ final class WorkspaceModel: ObservableObject {
         guard let rpc, selected?.cwd == root else {
             throw ClientError.connection("请连接并打开带项目目录的对话。")
         }
-        try await checkProjectPath(root: root, path: path, client: rpc)
-        let result = try await rpc.request("fs/readDirectory", ["path": .string(path)])
+        let entry = try await checkProjectPath(root: root, path: path, client: rpc)
+        let result = try await rpc.request("fs/readDirectory", ["path": .string(entry.path)])
         return (result["entries"].array ?? []).compactMap(ProjectEntry.init).sorted { first, second in
             if first.directory != second.directory { return first.directory }
             return first.name.localizedStandardCompare(second.name) == .orderedAscending
@@ -986,30 +1011,38 @@ final class WorkspaceModel: ObservableObject {
         guard let rpc, selected?.cwd == root else {
             throw ClientError.connection("请连接并打开带项目目录的对话。")
         }
-        let metadata = try await checkProjectPath(root: root, path: path, client: rpc)
+        return try await readProjectFile(root: root, path: path, client: rpc)
+    }
+
+    func conversationFile(_ link: ProjectFileLink, thread: String) async throws -> Data {
+        guard let rpc, online else { throw ClientError.connection("请先连接 Mac mini。") }
+        guard let root = conversations[thread]?.thread.cwd, !root.isEmpty else {
+            throw ClientError.invalid("这条对话没有项目目录。")
+        }
+        return try await readProjectFile(root: root, path: link.path, client: rpc)
+    }
+
+    private func readProjectFile(root: String, path: String, client: RPCClient) async throws -> Data {
+        let entry = try await checkProjectPath(root: root, path: path, client: client)
         let limit = 8 * 1024 * 1024
-        guard metadata["isFile"].bool == true, let size = metadata["sizeBytes"].integer, size <= limit else {
+        guard entry.metadata["isFile"].bool == true, let size = entry.metadata["sizeBytes"].integer, size <= limit else {
             throw ClientError.invalid("此版本只能读取大小已知且不超过 8 MB 的普通文件。")
         }
-        let response = try await rpc.request("fs/readFile", ["path": .string(path)])
+        let response = try await client.request("fs/readFile", ["path": .string(entry.path)])
+        guard rpc === client else { throw ClientError.connection("连接已变更，请重新打开文件。") }
         guard let base64 = response["dataBase64"].string, let data = Data(base64Encoded: base64), data.count <= limit else {
             throw ClientError.invalid("无法读取文件，或文件在读取时超过大小限制。")
         }
         return data
     }
 
-    @discardableResult
-    private func checkProjectPath(root: String, path: String, client: RPCClient) async throws -> JSON {
-        let rootPath = (root as NSString).standardizingPath
-        let target = (path as NSString).standardizingPath
-        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-        guard rootPath.hasPrefix("/"), rootPath != "/", target == rootPath || target.hasPrefix(prefix) else {
-            throw ClientError.invalid("路径不在当前项目目录内。")
-        }
+    private func checkProjectPath(root: String, path: String, client: RPCClient) async throws -> (path: String, metadata: JSON) {
+        let rootPath = try ProjectFileLink.scopedPath(root, in: root)
+        let target = try ProjectFileLink.scopedPath(path, in: rootPath)
         var candidate = rootPath
         var metadata = try await client.request("fs/getMetadata", ["path": .string(rootPath)])
         if target != rootPath {
-            for segment in target.dropFirst(prefix.count).split(separator: "/") {
+            for segment in target.dropFirst(rootPath.count + 1).split(separator: "/") {
                 candidate += "/" + segment
                 metadata = try await client.request("fs/getMetadata", ["path": .string(candidate)])
                 if metadata["isSymlink"].bool == true {
@@ -1017,14 +1050,15 @@ final class WorkspaceModel: ObservableObject {
                 }
             }
         }
-        return metadata
+        return (target, metadata)
     }
 
-    private func perform(_ client: RPCClient, thread: String? = nil, _ action: @escaping () async throws -> Void) {
+    private func perform(_ client: RPCClient, thread: String? = nil, synchronizesHistory: Bool = false,
+                         _ action: @escaping () async throws -> Void) {
         if let thread {
             busyThreads.insert(thread)
-            conversations[thread]?.issue = nil
-            restoreIssues.removeValue(forKey: thread)
+            if synchronizesHistory { restoreIssues.removeValue(forKey: thread) }
+            else { conversations[thread]?.issue = nil }
         } else {
             busy = true
             issue = nil
@@ -1042,15 +1076,15 @@ final class WorkspaceModel: ObservableObject {
             do { try await action() }
             catch {
                 guard rpc === client else { return }
-                if let thread { reportThreadIssue(error, thread: thread) }
-                else { issue = error.localizedDescription }
+                if let thread {
+                    if synchronizesHistory {
+                        if layout.pane(for: thread) != nil { restoreIssues[thread] = error.localizedDescription }
+                    } else {
+                        conversations[thread]?.issue = error.localizedDescription
+                    }
+                } else { issue = error.localizedDescription }
             }
         }
-    }
-
-    private func reportThreadIssue(_ error: Error, thread: String) {
-        if conversations[thread] != nil { conversations[thread]?.issue = error.localizedDescription }
-        else if layout.pane(for: thread) != nil { restoreIssues[thread] = error.localizedDescription }
     }
 
     private func handle(_ event: RPCEvent, client: RPCClient) {
@@ -1142,7 +1176,9 @@ final class WorkspaceModel: ObservableObject {
                 dispatchNext(thread)
             }
         case "error":
-            if let message = data["error"]["message"].string { conversations[thread]?.issue = message }
+            if data["willRetry"].bool != true, let message = data["error"]["message"].string {
+                conversations[thread]?.issue = message
+            }
         default: break
         }
     }

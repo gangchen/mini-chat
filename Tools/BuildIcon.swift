@@ -1,19 +1,24 @@
 import AppKit
 
 let pixels = 1024
+let phone = CommandLine.arguments.dropFirst(2).contains("--ios")
 let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8,
-                              samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                              samplesPerPixel: phone ? 3 : 4, hasAlpha: !phone, isPlanar: false, colorSpaceName: .deviceRGB,
                               bytesPerRow: 0, bitsPerPixel: 0)!
 NSGraphicsContext.saveGraphicsState()
 NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
 
 let base = NSRect(x: 92, y: 86, width: 840, height: 840)
-let shape = NSBezierPath(roundedRect: base, xRadius: 189, yRadius: 189)
+let shape = phone
+    ? NSBezierPath(rect: NSRect(x: 0, y: 0, width: pixels, height: pixels))
+    : NSBezierPath(roundedRect: base, xRadius: 189, yRadius: 189)
 NSGradient(starting: NSColor(srgbRed: 0.105, green: 0.19, blue: 0.30, alpha: 1),
            ending: NSColor(srgbRed: 0.055, green: 0.085, blue: 0.165, alpha: 1))!.draw(in: shape, angle: 270)
-NSColor.white.withAlphaComponent(0.15).setStroke()
-shape.lineWidth = 4
-shape.stroke()
+if !phone {
+    NSColor.white.withAlphaComponent(0.15).setStroke()
+    shape.lineWidth = 4
+    shape.stroke()
+}
 
 let window = NSBezierPath(roundedRect: NSRect(x: 250, y: 280, width: 524, height: 414),
                           xRadius: 64, yRadius: 64)

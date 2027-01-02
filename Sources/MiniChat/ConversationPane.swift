@@ -7,9 +7,10 @@ struct ConversationPane: View {
     @ObservedObject var state: WorkspaceModel
     let thread: String
     let compact: Bool
-    @StateObject private var scroll = TimelinePosition()
+    @StateObject private var scroll = TimelineState()
 
     private var focused: Bool { state.focusedID == thread }
+    private var collapsed: Bool { state.layout.panes.count >= 3 && !focused }
     private var running: Bool { state.activity[thread] != nil }
     private var approvals: [Approval] { state.approvals.filter { $0.threadID == thread } }
 
@@ -18,10 +19,19 @@ struct ConversationPane: View {
             VStack(spacing: 0) {
                 header(conversation)
                 Divider()
-                if let issue = conversation.issue {
+                if !collapsed, let issue = conversation.issue {
                     WorkspaceBanner(message: issue, icon: "exclamationmark.circle", color: .orange)
                 }
-                if state.uncertain.contains(thread) {
+                if !collapsed, let error = state.restoreIssues[thread] {
+                    HStack(spacing: 8) {
+                        Text("对话历史暂未同步").foregroundStyle(.secondary).help(error)
+                        Button("重试") { state.retryPane(thread) }.buttonStyle(.link)
+                            .disabled(!state.online || state.busyThreads.contains(thread))
+                    }
+                    .font(.caption)
+                    .padding(7)
+                }
+                if !collapsed, state.uncertain.contains(thread) {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("发送状态待确认。核对历史后再决定是否重发。", systemImage: "arrow.trianglehead.clockwise")
                             .font(.callout)
@@ -32,28 +42,96 @@ struct ConversationPane: View {
                     .padding(10)
                 }
                 timeline(conversation)
-                if conversation.waitingForApproval && approvals.isEmpty {
-                    WorkspaceBanner(message: "远端正在等待审批，当前连接还未收到审批请求。",
-                                    icon: "hand.raised", color: .orange)
+                if collapsed {
+                    statusBar(conversation)
+                } else {
+                    approvalControls(conversation)
+                    composer(conversation)
                 }
-                if !approvals.isEmpty {
-                    ScrollView {
-                        VStack(spacing: 8) {
-                            ForEach(approvals) { approval in
-                                ApprovalCard(approval: approval, responding: state.responding.contains(approval.id)) {
-                                    state.focus(thread)
-                                    state.answer(approval, decision: $0)
-                                }
-                            }
-                        }.padding(8)
-                    }
-                    .frame(maxHeight: compact ? 115 : 190)
-                    .background(Color.orange.opacity(0.07))
-                }
-                composer(conversation)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(nsColor: .windowBackgroundColor))
+            .environment(\.openURL, OpenURLAction { url in
+                if ["http", "https"].contains(url.scheme?.lowercased() ?? "") { return .systemAction }
+                guard let file = ProjectFileLink(url) else { return .discarded }
+                scroll.file = file
+                return .handled
+            })
+            .sheet(item: $scroll.file) { file in
+                ProjectFilePreview(file: file) { try await state.conversationFile(file, thread: thread) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func approvalControls(_ conversation: ConversationState) -> some View {
+        if conversation.waitingForApproval && approvals.isEmpty {
+            WorkspaceBanner(message: "远端正在等待审批，当前连接还未收到审批请求。",
+                            icon: "hand.raised", color: .orange)
+        }
+        if !approvals.isEmpty {
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(approvals) { approval in
+                        ApprovalCard(approval: approval, responding: state.responding.contains(approval.id)) {
+                            state.focus(thread)
+                            state.answer(approval, decision: $0)
+                        }
+                    }
+                }.padding(8)
+                .background(ConversationScrollBehavior())
+            }
+            .frame(maxHeight: compact ? 115 : 190)
+            .background(Color.orange.opacity(0.07))
+        }
+    }
+
+    private func statusBar(_ conversation: ConversationState) -> some View {
+        let waiting = !approvals.isEmpty || conversation.waitingForApproval
+        let hasDraft = !conversation.draft.isEmpty || !conversation.attachments.isEmpty
+        return VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8) {
+                Button {
+                    scroll.focusInput = !waiting
+                    state.focus(thread)
+                } label: {
+                    HStack(spacing: 8) {
+                        if waiting {
+                            Label("等待审批", systemImage: "hand.raised.fill").foregroundStyle(.orange)
+                        } else if state.uncertain.contains(thread) {
+                            Label("发送待核对", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+                        } else if conversation.issue != nil || conversation.attachmentIssue != nil || state.restoreIssues[thread] != nil {
+                            Label("查看问题", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+                        } else if !state.online {
+                            Label("等待连接", systemImage: "network.slash")
+                        } else if running {
+                            Label("运行中", systemImage: "circle.dotted").foregroundStyle(Color.accentColor)
+                        } else if state.busyThreads.contains(thread) {
+                            Label("同步中", systemImage: "arrow.triangle.2.circlepath")
+                        } else if conversation.outbox.isEmpty {
+                            Text("空闲")
+                        }
+                        if let first = conversation.outbox.first {
+                            Text("\(queueLabel(first.delivery)) · \(conversation.outbox.count)")
+                        }
+                        if hasDraft { Text("草稿") }
+                        Spacer(minLength: 0)
+                        if waiting { Text("查看").foregroundStyle(Color.accentColor) }
+                        else { Image(systemName: "square.and.pencil").accessibilityLabel("展开输入框") }
+                    }
+                    .lineLimit(1)
+                    .frame(minHeight: 25)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(waiting ? "查看审批请求" : "展开输入框")
+                if running { stopButton }
+            }
+            .padding(.horizontal, 9)
+            .controlSize(.small)
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
     }
 
@@ -62,11 +140,14 @@ struct ConversationPane: View {
             Button {
                 state.focus(thread)
             } label: {
-                VStack(alignment: .leading, spacing: 4) {
+                let layout = compact ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                layout {
                     Text(conversation.thread.title).font((compact ? Font.subheadline : .title3).weight(.semibold))
                         .lineLimit(1)
-                    if !conversation.thread.cwd.isEmpty {
-                        Text(conversation.thread.cwd)
+                        .layoutPriority(1)
+                    let path = conversation.thread.cwd
+                    if !path.isEmpty, !compact || !HostProfile.isStandaloneConversationDirectory(path) {
+                        Text(compact ? (path as NSString).lastPathComponent : path)
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     }
                 }
@@ -74,10 +155,10 @@ struct ConversationPane: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("选择此对话")
-            if !approvals.isEmpty || conversation.waitingForApproval {
+            .help(conversation.thread.cwd.isEmpty ? conversation.thread.title : conversation.thread.title + "\n" + conversation.thread.cwd)
+            if !collapsed && (!approvals.isEmpty || conversation.waitingForApproval) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(.orange).help("等待审批")
-            } else if running {
+            } else if !collapsed && running {
                 Image(systemName: state.online ? "circle.dotted" : "network.slash")
                     .foregroundStyle(.secondary).help(state.online ? "运行中" : "状态待确认")
             }
@@ -86,7 +167,7 @@ struct ConversationPane: View {
                     .buttonStyle(.borderless).help("关闭分屏")
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, compact ? 9 : 12).padding(.vertical, compact ? 5 : 8)
         .background(focused && compact ? Color.accentColor.opacity(0.12) : Color.clear)
     }
 
@@ -94,14 +175,14 @@ struct ConversationPane: View {
         GeometryReader { viewport in
           ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: compact ? 12 : 20) {
+                LazyVStack(alignment: .leading, spacing: compact ? 8 : 20) {
                     if conversation.nextHistory != nil {
                         Button("加载更早消息") { state.loadEarlier(thread) }
                             .disabled(!state.online || state.busyThreads.contains(thread))
                     }
                     ForEach(conversation.items) { item in
                         TimelineRow(item: item, images: ConversationImageContext(host: state.profile,
-                                    project: conversation.thread.cwd, messageID: item.id, online: state.online))
+                                    project: conversation.thread.cwd, messageID: item.id, online: state.online), compact: compact)
                     }
                     Color.clear.frame(height: 1).id("bottom")
                         .background {
@@ -111,12 +192,16 @@ struct ConversationPane: View {
                             }
                         }
                 }
-                .padding(.horizontal, compact ? 12 : 24).padding(.vertical, 12)
+                .padding(.horizontal, compact ? 9 : 24).padding(.vertical, compact ? 6 : 12)
                 .frame(maxWidth: 1000)
                 .frame(maxWidth: .infinity, alignment: .top)
+                .background(ConversationScrollBehavior(activate: collapsed ? { state.focus(thread) } : nil))
             }
             .coordinateSpace(name: "timeline")
             .defaultScrollAnchor(.bottom)
+            .onChange(of: viewport.size.height) { old, new in
+                if new < old && scroll.atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
             .onChange(of: conversation.items.last) { _, _ in
                 if scroll.atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
             }
@@ -138,7 +223,7 @@ struct ConversationPane: View {
     }
 
     private func composer(_ conversation: ConversationState) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: compact ? 3 : 5) {
             Divider()
             if !conversation.outbox.isEmpty {
                 if conversation.outbox.count == 1, let message = conversation.outbox.first {
@@ -146,6 +231,7 @@ struct ConversationPane: View {
                 } else {
                     ScrollView {
                         VStack(spacing: 4) { ForEach(conversation.outbox) { pendingRow($0) } }
+                            .background(ConversationScrollBehavior())
                     }
                     .frame(maxHeight: compact ? 76 : 112)
                 }
@@ -166,14 +252,15 @@ struct ConversationPane: View {
                 Text(issue).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
             }
             ComposerEditor(text: state.binding(thread, \.draft, default: ""),
+                           compact: compact, focusRequested: $scroll.focusInput,
                            onFocus: { state.focus(thread) },
                            onSend: { state.focus(thread); state.send(thread) },
                            onAttachments: { state.focus(thread); state.addAttachments($0, to: thread) })
-                .frame(height: compact ? 52 : 72)
+                .frame(height: compact ? nil : 72)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
             composerControls(conversation)
         }
-        .padding([.horizontal, .bottom], compact ? 8 : 14)
+        .padding([.horizontal, .bottom], compact ? 6 : 14)
     }
 
     private func composerControls(_ conversation: ConversationState) -> some View {
@@ -207,6 +294,13 @@ struct ConversationPane: View {
         }
     }
 
+    private var stopButton: some View {
+        Button { state.interrupt(thread) } label: { Image(systemName: "stop.fill") }
+            .help("停止当前任务").accessibilityLabel("停止当前任务")
+            .keyboardShortcut(focused ? KeyboardShortcut(".", modifiers: .command) : nil)
+            .disabled(!state.online || state.activity[thread]?.isEmpty != false)
+    }
+
     private func sendControls(_ conversation: ConversationState) -> some View {
         let queued = running || !state.online || !conversation.outbox.isEmpty || state.busyThreads.contains(thread)
         return HStack(spacing: 6) {
@@ -214,16 +308,13 @@ struct ConversationPane: View {
                 ProgressView().controlSize(.small)
                     .accessibilityLabel(conversation.isSendingAttachments ? "正在发送附件" : "正在读取附件")
             }
-            if running {
-                Button { state.interrupt(thread) } label: { Image(systemName: "stop.fill") }
-                    .help("停止当前任务").accessibilityLabel("停止当前任务")
-                    .keyboardShortcut(focused ? KeyboardShortcut(".", modifiers: .command) : nil)
-                    .disabled(!state.online || state.activity[thread]?.isEmpty != false)
-            }
+            if running { stopButton }
             Button(action: chooseAttachments) { Image(systemName: "paperclip") }
                 .help("添加图片或文件").accessibilityLabel("添加附件")
             Button { state.focus(thread); state.send(thread) } label: {
-                Label(queued ? "排队" : "发送", systemImage: queued ? "clock" : "arrow.up")
+                let label = Label(queued ? "排队" : "发送", systemImage: queued ? "clock" : "arrow.up")
+                if compact { label.labelStyle(.iconOnly) }
+                else { label }
             }
             .buttonStyle(.borderedProminent)
             .help(queued ? "待当前任务结束后发送" : "发送")
@@ -371,6 +462,61 @@ struct ConversationPane: View {
     }
 }
 
+/// Configure the enclosing scroll view without intercepting text selection or links.
+struct ConversationScrollBehavior: NSViewRepresentable {
+    var activate: (() -> Void)?
+
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ nsView: Marker, context: Context) {
+        nsView.activate = activate
+    }
+
+    static func dismantleNSView(_ nsView: Marker, coordinator: ()) {
+        nsView.activate = nil
+    }
+
+    final class Marker: NSView {
+        var activate: (() -> Void)? {
+            didSet {
+                if (activate == nil) != (oldValue == nil) { updateClickTarget() }
+            }
+        }
+        private var monitor: Any?
+        private var pressed = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            updateClickTarget()
+            guard window != nil, let scroll = enclosingScrollView else { return }
+            scroll.scrollerStyle = .overlay
+            scroll.autohidesScrollers = true
+        }
+
+        private func updateClickTarget() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+            pressed = false
+            guard activate != nil, window != nil, let clip = enclosingScrollView?.contentView else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged]) {
+                [weak self, weak clip] event in
+                guard let self, let clip, event.window === clip.window else { return event }
+                if event.type == .leftMouseDown {
+                    let hit = clip.window?.contentView?.hitTest(event.locationInWindow)
+                    self.pressed = hit?.isDescendant(of: clip) == true
+                } else {
+                    if self.pressed, event.type == .leftMouseUp {
+                        DispatchQueue.main.async { [weak self] in self?.activate?() }
+                    }
+                    self.pressed = false
+                }
+                return event
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
 private struct TimelineBottom: PreferenceKey {
     static let defaultValue = CGFloat.infinity
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -379,8 +525,10 @@ private struct TimelineBottom: PreferenceKey {
 }
 
 @MainActor
-private final class TimelinePosition: ObservableObject {
+private final class TimelineState: ObservableObject {
     @Published var atBottom = true
+    @Published var focusInput = false
+    @Published var file: ProjectFileLink?
 }
 
 extension JSON {

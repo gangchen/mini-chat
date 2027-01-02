@@ -4,6 +4,12 @@ public struct MarkdownDocument {
     public enum InlineContent {
         case text(AttributedString)
         case image(ConversationImage)
+        case fileLink(AttributedString, URL)
+    }
+
+    private enum InlineDestination: Equatable {
+        case image(URL)
+        case file(URL)
     }
 
     public struct Block {
@@ -119,22 +125,35 @@ public struct MarkdownDocument {
     }
 
     public static func inlineContent(_ text: AttributedString) -> [InlineContent] {
-        var segments: [(url: URL?, text: AttributedString)] = []
+        var segments: [(destination: InlineDestination?, text: AttributedString)] = []
         for run in text.runs {
-            let url = run.imageURL ?? run.link.flatMap { ConversationImage.isRemoteImageLink($0) ? $0 : nil }
+            let destination: InlineDestination?
+            if let imageURL = run.imageURL ?? run.link.flatMap({ ConversationImage.isRemoteImageLink($0) ? $0 : nil }) {
+                destination = .image(imageURL)
+            } else if let fileURL = run.link, ProjectFileLink(fileURL) != nil {
+                destination = .file(fileURL)
+            } else {
+                destination = nil
+            }
             let slice = AttributedString(text[run.range])
-            if let index = segments.indices.last, segments[index].url == url {
+            if let index = segments.indices.last, segments[index].destination == destination {
                 segments[index].text.append(slice)
             } else {
-                segments.append((url, slice))
+                segments.append((destination, slice))
             }
         }
         return segments.compactMap { segment in
             let label = String(segment.text.characters)
-            if let url = segment.url {
+            switch segment.destination {
+            case .image(let url):
                 return .image(ConversationImage(url: url, alt: label == "\u{FFFC}" ? "" : label))
+            case .file(let url):
+                var title = segment.text
+                title.link = nil
+                return .fileLink(title, url)
+            case nil:
+                return label.allSatisfy(\.isWhitespace) ? nil : .text(segment.text)
             }
-            return label.allSatisfy(\.isWhitespace) ? nil : .text(segment.text)
         }
     }
 }

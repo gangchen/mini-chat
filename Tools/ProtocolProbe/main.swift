@@ -160,6 +160,7 @@ struct ProtocolProbe {
                 let check = try await later.request("fs/getMetadata", ["path": .string(folder)])
                 guard check["isDirectory"].bool == true else { throw ClientError.invalid("Project folder was not created") }
                 print("Remote project folder creation passed")
+                try await checkStandaloneConversations(later, fixture: fixture)
                 await later.close()
                 return
             default: break
@@ -173,6 +174,41 @@ struct ProtocolProbe {
         let rpc = RPCClient(transport: transport)
         try await rpc.initialize()
         return rpc
+    }
+
+    private static func checkStandaloneConversations(_ client: RPCClient, fixture: URL) async throws {
+        let home = fixture.appendingPathComponent("测试 Home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false)
+        var directories: Set<String> = []
+        for _ in 0..<2 {
+            let output = Pipe()
+            let shell = Process()
+            shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+            shell.arguments = ["-c", HostProfile.standaloneConversationScript]
+            shell.environment = ["HOME": home.path]
+            shell.standardOutput = output
+            try shell.run()
+            shell.waitUntilExit()
+            let path = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .newlines)
+            guard shell.terminationStatus == 0, path.hasPrefix(home.path + "/"),
+                  HostProfile.isStandaloneConversationDirectory(path), directories.insert(path).inserted else {
+                throw ClientError.invalid("Standalone conversation did not get a unique workspace")
+            }
+            let attributes = try FileManager.default.attributesOfItem(atPath: path)
+            guard attributes[.posixPermissions] as? Int == 0o700 else {
+                throw ClientError.invalid("Standalone workspace is not private")
+            }
+            let start = try await client.request("thread/start", [
+                "cwd": .string(path), "approvalPolicy": "never", "sandbox": "read-only"
+            ])
+            guard let thread = ThreadSummary(start["thread"]),
+                  ProjectConversations.directory(thread.cwd) == ProjectConversations.directory(path),
+                  ProjectConversations.project(for: thread.cwd, in: [fixture.path]) == nil else {
+                throw ClientError.invalid("Codex did not use the standalone workspace")
+            }
+        }
+        print("Two standalone chats used distinct private workspaces outside the project")
     }
 
     private static func checkSteering(_ client: RPCClient, fixture: URL) async throws {
@@ -449,6 +485,25 @@ struct ProtocolProbe {
     }
 
     private static func checkClientPresentation() throws {
+        let project = "/Users/fixture/Project"
+        let relative = URL(string: "./docs/%E6%8A%A5%E5%91%8A%20a.md#L12-L15").flatMap(ProjectFileLink.init)
+        let file = URL(string: "file:///Users/fixture/Project/main.swift:21:3").flatMap(ProjectFileLink.init)
+        let bare = URL(string: "README.md:7").flatMap(ProjectFileLink.init)
+        let encoded = URL(string: "/Users/fixture/Project/name%3A4").flatMap(ProjectFileLink.init)
+        guard relative?.line == 12, file?.path == project + "/main.swift", file?.line == 21,
+              bare?.path == "README.md", bare?.line == 7, encoded?.path == project + "/name:4", encoded?.line == nil,
+              try ProjectFileLink.scopedPath(relative?.path ?? "", in: project) == project + "/docs/报告 a.md",
+              URL(string: "https://example.com/report.pdf").flatMap(ProjectFileLink.init) == nil,
+              URL(string: "file://example.com/report.pdf").flatMap(ProjectFileLink.init) == nil,
+              (try? ProjectFileLink.scopedPath("../ProjectOther/file.txt", in: project)) == nil else {
+            throw ClientError.invalid("Project links lost their path, line number, or directory boundary")
+        }
+        let markdownLink = MarkdownDocument("[查看报告](./docs/report.md#L12)")
+        guard case .paragraph(let content)? = markdownLink.blocks.first?.content,
+              case .fileLink(let linkTitle, let destination)? = MarkdownDocument.inlineContent(content).first,
+              String(linkTitle.characters) == "查看报告", ProjectFileLink(destination)?.line == 12 else {
+            throw ClientError.invalid("Markdown project links must render as clickable file links")
+        }
         var host = HostProfile()
         guard !host.isConfigured, host.address.isEmpty, host.user.isEmpty,
               host.codexPath.isEmpty, host.socketPath.isEmpty else {

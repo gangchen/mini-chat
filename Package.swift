@@ -3,8 +3,11 @@ import PackageDescription
 
 let package = Package(
     name: "MiniChat",
-    platforms: [.macOS(.v14)],
-    products: [.executable(name: "MiniChat", targets: ["MiniChat"])],
+    platforms: [.macOS(.v14), .iOS(.v17)],
+    products: [
+        .executable(name: "MiniChat", targets: ["MiniChat"]),
+        .library(name: "MiniChatCore", targets: ["MiniChatCore"]),
+    ],
     dependencies: [
         .package(url: "https://github.com/apple/swift-nio.git", exact: "2.106.1"),
     ],

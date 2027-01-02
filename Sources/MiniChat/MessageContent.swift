@@ -5,6 +5,9 @@ import SwiftUI
 struct MessageContent: View, Equatable {
     let source: String
     let images: ConversationImageContext
+    @Environment(\.openURL) private var openURL
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.source == rhs.source && lhs.images == rhs.images }
 
     var body: some View {
         let blocks = MarkdownDocument(source).blocks
@@ -63,6 +66,10 @@ struct MessageContent: View, Equatable {
                     switch parts[index] {
                     case .text(let contents): Text(contents).textSelection(.enabled)
                     case .image(let image): images.preview(image)
+                    case .fileLink(let title, let url):
+                        Button { openURL(url) } label: { Text(title) }
+                            .buttonStyle(.link)
+                            .accessibilityAddTraits(.isLink)
                     }
                 }
             }
@@ -93,6 +100,7 @@ struct MessageContent: View, Equatable {
             .padding(1)
             .background(Color.secondary.opacity(0.22))
             .clipShape(RoundedRectangle(cornerRadius: 6))
+            .background(ConversationScrollBehavior())
         }
         .accessibilityLabel("表格")
     }
@@ -123,6 +131,7 @@ struct MessageContent: View, Equatable {
                 Text(verbatim: code).font(.system(.callout, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(9)
+                    .background(ConversationScrollBehavior())
             }
         }
         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))

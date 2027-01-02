@@ -6,6 +6,7 @@ struct ConversationTiles<Content: View>: View {
     let resize: (ConversationLayout.Divider, Double) -> Void
     @ViewBuilder let content: (ConversationLayout.Pane) -> Content
     @GestureState private var dragging: DraggedDivider?
+    @StateObject private var hover = DividerHover()
 
     private struct DraggedDivider {
         let divider: ConversationLayout.Divider
@@ -40,6 +41,8 @@ struct ConversationTiles<Content: View>: View {
     private func handle(_ divider: TileGeometry.Handle, size: CGSize) -> some View {
         let frame = divider.frame
         let vertical = divider.id != .rows
+        let highlighted = hover.divider == divider.id || dragging?.divider == divider.id
+        let hitWidth: CGFloat = 12
         let available = vertical ? size.width : size.height
         let gap = vertical ? frame.width : frame.height
         let percent = Int((fraction(divider.id) * 100).rounded())
@@ -54,9 +57,14 @@ struct ConversationTiles<Content: View>: View {
             Capsule()
                 .fill(Color(nsColor: .secondaryLabelColor))
                 .frame(width: vertical ? 3 : 24, height: vertical ? 24 : 3)
+                .opacity(highlighted ? 1 : 0)
         }
-            .frame(width: frame.width, height: frame.height)
+            .frame(width: vertical ? hitWidth : frame.width, height: vertical ? frame.height : hitWidth)
             .contentShape(Rectangle())
+            .onHover { inside in
+                if inside { hover.divider = divider.id }
+                else if hover.divider == divider.id { hover.divider = nil }
+            }
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named("conversation-tiles"))
                 .updating($dragging) { value, active, _ in
                     active = DraggedDivider(divider: divider.id, fraction: CGFloat(fractionAt(value.location)))
@@ -76,7 +84,8 @@ struct ConversationTiles<Content: View>: View {
                 @unknown default: break
                 }
             }
-            .offset(x: frame.minX, y: frame.minY)
+            .offset(x: vertical ? frame.midX - hitWidth / 2 : frame.minX,
+                    y: vertical ? frame.minY : frame.midY - hitWidth / 2)
         return resizePointer(dividerView, vertical: vertical)
     }
 
@@ -85,6 +94,10 @@ struct ConversationTiles<Content: View>: View {
         if #available(macOS 15, *) { view.pointerStyle(vertical ? .columnResize : .rowResize) }
         else { view }
     }
+}
+
+private final class DividerHover: ObservableObject {
+    @Published var divider: ConversationLayout.Divider?
 }
 
 private struct TileGeometry {
@@ -99,8 +112,8 @@ private struct TileGeometry {
 
     init(count: Int, size: CGSize, fraction: (Divider) -> CGFloat) {
         let twoRows = count > 2 || (count == 2 && size.width < 475)
-        let gapX = min(12, size.width)
-        let gapY = min(12, size.height)
+        let gapX = min(4, size.width)
+        let gapY = min(4, size.height)
         var cells: [CGRect] = []
         var dividers: [Handle] = []
         let topHeight = twoRows ? Self.split(size.height - gapY, at: fraction(.rows), minimum: 178) : size.height

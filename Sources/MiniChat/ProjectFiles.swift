@@ -137,10 +137,7 @@ struct ProjectFiles: View {
 
     private func save() {
         guard let data = panel.data else { return }
-        let dialog = NSSavePanel()
-        dialog.nameFieldStringValue = panel.name
-        guard dialog.runModal() == .OK, let url = dialog.url else { return }
-        do { try data.write(to: url, options: .atomic) }
+        do { try ProjectFilePreview.save(data, as: panel.name) }
         catch { panel.error = error.localizedDescription }
     }
 }

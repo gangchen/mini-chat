@@ -17,6 +17,7 @@ public struct HostProfile: Codable, Hashable, Sendable {
             && codexPath.hasPrefix("/") && codexPath.isPrintablePath
     }
 
+    #if os(macOS)
     private var ssh: [String] {
         var arguments = [
             "-F", "/dev/null", "-T", "-a", "-x", "-p", String(port),
@@ -46,6 +47,49 @@ public struct HostProfile: Codable, Hashable, Sendable {
             try await Task.sleep(for: .milliseconds(125))
         }
         throw ClientError.timeout("启动远端 daemon")
+    }
+
+    private static let standaloneConversationsFolder = "Library/Application Support/Mini Chat/Standalone Chats"
+
+    package static let standaloneConversationScript = #"""
+        set -eu
+        case "$HOME" in
+            /?*) ;;
+            *) exit 1 ;;
+        esac
+        umask 077
+        root="$HOME/\#(standaloneConversationsFolder)"
+        /bin/mkdir -p "$root"
+        stamp=$(/bin/date +%Y-%m-%d)
+        exec /usr/bin/mktemp -d "$root/$stamp-XXXXXXXX"
+        """#
+
+    package static func isStandaloneConversationDirectory(_ path: String) -> Bool {
+        guard path.hasPrefix("/"), path.isPrintablePath else { return false }
+        let directory = path as NSString
+        return directory.deletingLastPathComponent.hasSuffix("/" + standaloneConversationsFolder)
+            && directory.lastPathComponent.range(of: #"^\d{4}-\d{2}-\d{2}-[A-Za-z0-9]{8}$"#,
+                                                   options: .regularExpression) != nil
+    }
+
+    package func createStandaloneConversationDirectory() async throws -> String {
+        let args = try arguments(beforeHost: [], command: "/bin/sh -c " + Self.standaloneConversationScript.shellQuoted)
+        let process = try SSHProcess(arguments: args, captureOutput: true)
+        defer { process.stop() }
+        for _ in 0..<120 {
+            if !process.process.isRunning {
+                guard process.process.terminationStatus == 0 else {
+                    throw ClientError.connection(process.failure(or: "无法在 Mac mini 上创建对话工作目录。"))
+                }
+                if let path = try process.output().split(whereSeparator: \.isNewline).last.map(String.init),
+                   Self.isStandaloneConversationDirectory(path) {
+                    return path
+                }
+                throw ClientError.connection("Mac mini 未返回有效的对话工作目录。")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw ClientError.timeout("创建对话工作目录")
     }
 
     public func uploadAttachments(_ draft: [DraftAttachment]) async throws -> UploadedAttachments {
@@ -130,6 +174,7 @@ public struct HostProfile: Codable, Hashable, Sendable {
             print $chunk or die "无法传输图片。\n";
         }
         """#
+    #endif
 }
 
 private extension String {
@@ -137,6 +182,7 @@ private extension String {
     var shellQuoted: String { "'" + replacingOccurrences(of: "'", with: "'\\''") + "'" }
 }
 
+#if os(macOS)
 private final class SSHProcess {
     let directory: URL
     let process = Process()
@@ -257,3 +303,4 @@ public final class HostConnection {
 
     deinit { close() }
 }
+#endif

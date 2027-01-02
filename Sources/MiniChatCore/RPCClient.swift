@@ -45,7 +45,7 @@ public actor RPCClient {
         try await write(["method": "initialized", "params": [:]])
     }
 
-    public func request(_ method: String, _ params: JSON = [:]) async throws -> JSON {
+    public func request(_ method: String, _ params: JSON = [:], timeout: Duration = .seconds(20)) async throws -> JSON {
         guard !stopped else { throw ClientError.connection("Codex 连接已关闭。") }
         nextID += 1
         let id = nextID
@@ -53,11 +53,11 @@ public actor RPCClient {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { reply in
                 if Task.isCancelled { reply.resume(throwing: CancellationError()); return }
-                let timeout = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                let deadline = Task { [weak self] in
+                    do { try await Task.sleep(for: timeout) } catch { return }
                     await self?.fail(id, ClientError.timeout(method))
                 }
-                pending[id] = Pending(reply: reply, timeout: timeout)
+                pending[id] = Pending(reply: reply, timeout: deadline)
                 Task { [weak self] in
                     guard let self else { return }
                     do { try await self.write(message) }
@@ -66,6 +66,17 @@ public actor RPCClient {
             }
         } onCancel: {
             Task { await self.fail(id, CancellationError()) }
+        }
+    }
+
+    public func requestSnapshot(_ method: String, _ params: JSON = [:],
+                                timeout: Duration = .seconds(20)) async throws -> JSON {
+        do {
+            return try await request(method, params, timeout: timeout)
+        } catch let error as ClientError {
+            guard case .timeout = error, !stopped, !Task.isCancelled else { throw error }
+            // Snapshot requests only read server state, so a late response is safe to ignore.
+            return try await request(method, params, timeout: timeout)
         }
     }
 

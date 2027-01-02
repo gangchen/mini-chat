@@ -40,6 +40,7 @@ public struct UploadedAttachments: Sendable {
     }
 }
 
+#if os(macOS)
 package enum AttachmentTransfer {
     package static let receiverScript = """
         set -eu
@@ -104,3 +105,4 @@ package enum AttachmentTransfer {
         throw ClientError.timeout("准备附件")
     }
 }
+#endif
