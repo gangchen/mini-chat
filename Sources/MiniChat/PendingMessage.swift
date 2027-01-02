@@ -2,10 +2,10 @@ import Foundation
 import MiniChatCore
 
 struct PendingMessage: Identifiable {
-    enum Delivery { case queued, sending, paused, uncertain }
+    enum Delivery: String, Codable { case queued, sending, paused, uncertain }
 
-    let id = UUID()
-    let text: String
+    var id = UUID()
+    var text: String
     let attachments: [DraftAttachment]
     let access: AccessMode
     let model: String

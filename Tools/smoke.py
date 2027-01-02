@@ -66,6 +66,7 @@ class Fixture(BaseHTTPRequestHandler):
         follow_up = any("Fixture immediate follow-up" in text for text in user_text)
         tool_name = {
             "Fixture approval test": "approve",
+            "Fixture structured question": "question",
             "Fixture request permission test": "permission",
             "Fixture reuse permission test": "reuse",
             "Fixture full access test": "full",
@@ -77,10 +78,12 @@ class Fixture(BaseHTTPRequestHandler):
                 self.send_error(422, "Expected an image payload")
                 return
         second_thread = user_text and "Second live thread" in user_text[-1]
+        burst = user_text and user_text[-1] == "Fixture streaming burst"
+        parallel = user_text and user_text[-1] == "Fixture reply during burst"
         call_id = f"call_mini_chat_{tool_name}"
         tool_output = any(item.get("call_id") == call_id
                               and item.get("type") == "function_call_output" for item in inputs)
-        if not tool_name:
+        if not tool_name and not burst and not parallel:
             started = "started-steer" if steering else "started-second" if second_thread else "started"
             release = "release-steer" if steering else "release"
             (self.server.state / started).touch()
@@ -94,8 +97,18 @@ class Fixture(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         text = "Second response after client disconnect" if second_thread else "Response after client disconnect"
+        if burst:
+            text = "a" * 5000
+        elif parallel:
+            text = "Reply while the other turn is streaming"
         if follow_up:
             text = "Immediate follow-up seen"
+        if tool_name == "question" and tool_output:
+            answer = next(item for item in inputs if item.get("call_id") == call_id
+                          and item.get("type") == "function_call_output")
+            assert "Confirmed" in str(answer), "Structured answer did not reach the model"
+            text = "Structured answer received"
+
         if mixed_attachment and tool_output:
             results = [item for item in inputs if item.get("call_id") == call_id and item.get("type") == "function_call_output"]
             assert "mini-chat file payload" in str(results) and "changed after attaching" not in str(results)
@@ -117,6 +130,10 @@ class Fixture(BaseHTTPRequestHandler):
             ("response.output_item.done", {"output_index": 0, "item": message}),
             ("response.completed", {"response": response}),
         ]
+        if burst:
+            delta = ("response.output_text.delta", {"item_id": "msg_fixture", "output_index": 0,
+                                                   "content_index": 0, "delta": "a"})
+            events[2:3] = [delta] * len(text)
         if tool_name and not tool_output:
             function = "exec_command"
             if tool_name == "approve":
@@ -125,6 +142,13 @@ class Fixture(BaseHTTPRequestHandler):
                     "sandbox_permissions": "require_escalated",
                     "justification": "Exercise one-time approval with a harmless fixture command."
                 }
+            elif tool_name == "question":
+                function = "request_user_input"
+                arguments = {"questions": [{
+                    "id": "choice", "header": "Choice", "question": "Which option should I use?",
+                    "options": [{"label": "Confirmed", "description": "Use option A"},
+                                {"label": "Later", "description": "Use option B"}]
+                }]}
             elif tool_name == "permission":
                 function = "request_permissions"
                 arguments = {
@@ -155,6 +179,14 @@ class Fixture(BaseHTTPRequestHandler):
                 ("response.completed", {"response": response}),
             ]
         for n, (kind, fields) in enumerate(events):
+            if burst and kind == "response.output_item.done":
+                self.wfile.flush()
+                (self.server.state / "burst-written").touch()
+                deadline = monotonic() + 10
+                while not (self.server.state / "release-burst").exists():
+                    if monotonic() > deadline:
+                        return
+                    sleep(0.025)
             event = json.dumps({"type": kind, "sequence_number": n, **fields})
             self.wfile.write(f"event: {kind}\ndata: {event}\n\n".encode())
         self.wfile.flush()
@@ -172,7 +204,8 @@ with tempfile.TemporaryDirectory(prefix="mc-", dir=os.environ.get("MINI_CHAT_FIX
             server = subprocess.Popen(
                 [codex, "app-server", "--listen", f"unix://{socket}", "-c", 'model_provider="fixture"',
                  "-c", provider, "-c", f'model="{model}"', "-c", "analytics.enabled=false",
-                 "-c", "features.request_permissions_tool=true"],
+                 "-c", "features.request_permissions_tool=true",
+                 "-c", "features.default_mode_request_user_input=true"],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
             )
             try:

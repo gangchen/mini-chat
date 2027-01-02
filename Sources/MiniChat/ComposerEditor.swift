@@ -10,12 +10,22 @@ enum ComposerPasteboard {
     ]
     static let types: [NSPasteboard.PasteboardType] = [.fileURL] + imageTypes
 
+    static func canReadAttachments(from board: NSPasteboard) -> Bool {
+        board.types?.contains(where: isAttachmentType) == true
+    }
+
+    static func isAttachmentType(_ type: NSPasteboard.PasteboardType) -> Bool {
+        type == .fileURL || UTType(type.rawValue)?.conforms(to: .image) == true
+    }
+
     static func sources(from board: NSPasteboard) -> [AttachmentSource] {
         let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?
             .compactMap { $0 as? URL }.filter(\.isFileURL) ?? []
         if !files.isEmpty { return files.map(AttachmentSource.file) }
         return (board.pasteboardItems ?? []).compactMap { item in
-            imageTypes.lazy.compactMap { item.data(forType: $0) }.first.map(AttachmentSource.image)
+            let otherFormats = item.types.filter { !types.contains($0) && isAttachmentType($0) }
+            return (imageTypes + otherFormats).lazy.compactMap { item.data(forType: $0) }
+                .first(where: { !$0.isEmpty }).map(AttachmentSource.image)
         }
     }
 }
@@ -158,8 +168,31 @@ struct ComposerEditor: NSViewRepresentable {
             if !receiveAttachments(from: .general) { super.paste(sender) }
         }
 
+        override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+            ComposerPasteboard.types + super.readablePasteboardTypes.filter { !ComposerPasteboard.types.contains($0) }
+        }
+
+        private var canPasteAttachments: Bool {
+            isEditable && onAttachments != nil && ComposerPasteboard.canReadAttachments(from: .general)
+        }
+
+        override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+            if menuItem.action == #selector(paste(_:)), canPasteAttachments { return true }
+            return super.validateMenuItem(menuItem)
+        }
+
+        override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(paste(_:)), canPasteAttachments { return true }
+            return super.validateUserInterfaceItem(item)
+        }
+
         override func readSelection(from board: NSPasteboard) -> Bool {
             receiveAttachments(from: board) || super.readSelection(from: board)
+        }
+
+        override func readSelection(from board: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+            if ComposerPasteboard.isAttachmentType(type), receiveAttachments(from: board) { return true }
+            return super.readSelection(from: board, type: type)
         }
 
         override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
@@ -182,7 +215,7 @@ struct ComposerEditor: NSViewRepresentable {
         }
 
         private func receiveAttachments(from board: NSPasteboard) -> Bool {
-            guard let onAttachments else { return false }
+            guard isEditable, let onAttachments else { return false }
             let sources = ComposerPasteboard.sources(from: board)
             guard !sources.isEmpty else { return false }
             onAttachments(sources)

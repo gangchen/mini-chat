@@ -6,17 +6,43 @@ struct MessageContent: View, Equatable {
     let source: String
     let images: ConversationImageContext
     @Environment(\.openURL) private var openURL
+    @StateObject private var rendered = Rendering()
+
+    private final class Rendering: ObservableObject {
+        @Published var document: MarkdownDocument?
+        var source: String?
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.source == rhs.source && lhs.images == rhs.images }
 
-    var body: some View {
-        let blocks = MarkdownDocument(source).blocks
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(blocks.indices, id: \.self) { index in
-                block(blocks[index])
+    @ViewBuilder var body: some View {
+        if source.utf8.count <= 8_192 {
+            let blocks = MarkdownDocument(source).blocks
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(blocks.indices, id: \.self) { index in block(blocks[index]) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Group {
+                if let document = rendered.document, rendered.source == source {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(document.blocks.indices, id: \.self) { index in block(document.blocks[index]) }
+                    }
+                } else {
+                    ProgressView("正在整理长消息…").controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .task(id: source) {
+                let text = source
+                guard rendered.source != text else { return }
+                let parser = Task.detached(priority: .userInitiated) { MarkdownDocument(text) }
+                let document = await parser.value
+                guard !Task.isCancelled else { return }
+                rendered.source = text
+                rendered.document = document
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func block(_ block: MarkdownDocument.Block) -> some View {

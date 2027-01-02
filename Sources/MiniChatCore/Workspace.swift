@@ -1,6 +1,6 @@
 import Foundation
 
-public struct ThreadSummary: Identifiable, Equatable, Sendable {
+public struct ThreadSummary: Identifiable, Equatable, Codable, Sendable {
     public let id: String
     public var name: String?
     public var preview: String?
@@ -9,6 +9,8 @@ public struct ThreadSummary: Identifiable, Equatable, Sendable {
     public let cwd: String
     public let status: String
     public let waiting: Bool
+    package let updatedAt: Date?
+    package let waitingForInput: Bool?
     public var title: String {
         if let name, !name.isEmpty { return name }
         let words = preview?.prefix(500).split(whereSeparator: \.isWhitespace).joined(separator: " ") ?? ""
@@ -26,6 +28,8 @@ public struct ThreadSummary: Identifiable, Equatable, Sendable {
         cwd = object["cwd"].string ?? ""
         status = object["status"]["type"].string ?? "unknown"
         waiting = object["status"]["activeFlags"].array?.contains("waitingOnApproval") == true
+        updatedAt = TimelineTimestamp.date(object["updatedAt"])
+        waitingForInput = object["status"]["activeFlags"].array?.contains("waitingOnUserInput")
     }
 }
 
@@ -83,7 +87,7 @@ public struct AccountQuota: Equatable {
     }
 }
 
-public enum AccessMode: String, CaseIterable, Identifiable, Sendable {
+public enum AccessMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case readOnly, workspaceWrite, fullAccess
     public var id: String { rawValue }
     public var title: String {
@@ -129,6 +133,11 @@ public struct TimelineTimestamp: Equatable, Sendable {
         if primary?.approximate != false, fallback?.approximate == false { return fallback }
         return primary ?? fallback
     }
+
+    package static func date(_ value: JSON, milliseconds: Bool = false) -> Date? {
+        guard let time = value.integer, time > 0 else { return nil }
+        return Date(timeIntervalSince1970: Double(time) / (milliseconds ? 1000 : 1))
+    }
 }
 
 public struct TimelineItem: Identifiable, Equatable, Sendable {
@@ -139,6 +148,11 @@ public struct TimelineItem: Identifiable, Equatable, Sendable {
     public var status: String?
     public var images: [ConversationImage]
     public var timestamp: TimelineTimestamp?
+    package var turnID: String?
+    package var commandActivity: String?
+    package var clientMessageID: String?
+    package var fileOutputs: [String] = []
+    package var streaming: Bool?
 
     public init(id: String, kind: String, title: String, text: String, status: String? = nil,
                 images: [ConversationImage] = [], timestamp: TimelineTimestamp? = nil) {
@@ -165,6 +179,7 @@ public struct TimelineItem: Identifiable, Equatable, Sendable {
                 }
             }
             self.init(id: id, kind: kind, title: "你", text: text, status: status, images: images)
+            clientMessageID = item["clientUserMessageId"].string
         case "agentMessage":
             self.init(id: id, kind: kind, title: "Codex", text: item["text"].string ?? "", status: status)
         case "imageGeneration":
@@ -192,29 +207,48 @@ public struct TimelineItem: Identifiable, Equatable, Sendable {
         case "commandExecution":
             self.init(id: id, kind: kind, title: item["command"].string ?? "执行命令",
                       text: item["aggregatedOutput"].string ?? "", status: status)
+            commandActivity = (item["commandActions"].array ?? []).lazy.compactMap(ConversationProgress.commandActivity).first
         case "fileChange":
             let paths = (item["changes"].array ?? []).compactMap { $0["path"].string }
             self.init(id: id, kind: kind, title: "文件改动", text: paths.joined(separator: "\n"), status: status)
+            fileOutputs = (item["changes"].array ?? []).compactMap { change in
+                guard change["kind"]["type"].string != "delete", change["kind"].string != "delete" else { return nil }
+                return change["kind"]["movePath"].string ?? change["path"].string
+            }
         case "contextCompaction":
             self.init(id: id, kind: kind, title: "压缩上下文", text: "", status: status)
-        case "mcpToolCall", "dynamicToolCall", "collabAgentToolCall":
+        case "mcpToolCall", "dynamicToolCall":
+            let provider = item["server"].string ?? item["namespace"].string
+            let tool = item["tool"].string ?? "工具"
+            let title = provider == "search_service" && tool == "web_run" ? "search_service.web_run" : tool
+            self.init(id: id, kind: kind, title: title, text: Self.toolDetails(item, provider: provider), status: status)
+        case "collabAgentToolCall":
             self.init(id: id, kind: kind, title: item["tool"].string ?? "工具",
-                      text: item["server"].string ?? "", status: status)
+                      text: item["prompt"].string ?? "", status: status)
         case "webSearch":
-            self.init(id: id, kind: kind, title: "搜索", text: item["query"].string ?? "", status: status)
+            let query = item["query"].string ?? ""
+            let action = item["action"]
+            let alternatives = action["queries"].array?.compactMap(\.string).joined(separator: "\n")
+            let detail = query.isEmpty ? alternatives ?? action["query"].string ?? action["url"].string ?? "" : query
+            self.init(id: id, kind: kind, title: "搜索", text: detail, status: status)
         default:
             return nil
         }
-        let start = Self.date(item["startedAtMs"], milliseconds: true)
-        let end = Self.date(item["completedAtMs"], milliseconds: true)
+        let start = TimelineTimestamp.date(item["startedAtMs"], milliseconds: true)
+        let end = TimelineTimestamp.date(item["completedAtMs"], milliseconds: true)
         timestamp = (kind == "userMessage" ? start ?? end : end ?? start).map { TimelineTimestamp(date: $0) }
     }
 
     public static func history(_ item: JSON, turn: JSON) -> Self? {
         guard var message = Self(item) else { return nil }
+        message.turnID = turn["id"].string
+        if message.kind == "agentMessage" { message.streaming = turn["status"] == "inProgress" && item["status"] == "inProgress" }
+        if message.kind == "webSearch", message.status == nil, turn["status"].string == "completed" {
+            message.status = "completed"
+        }
         if message.timestamp == nil {
-            let start = date(turn["startedAt"])
-            let end = date(turn["completedAt"])
+            let start = TimelineTimestamp.date(turn["startedAt"])
+            let end = TimelineTimestamp.date(turn["completedAt"])
             let nearby = message.kind == "userMessage" ? start ?? end : end ?? start
             message.timestamp = nearby.map { TimelineTimestamp(date: $0, approximate: true) }
         }
@@ -224,9 +258,12 @@ public struct TimelineItem: Identifiable, Equatable, Sendable {
     public static func notification(_ event: JSON, completed: Bool, receivedAt: Date = .now) -> Self? {
         let item = event["item"]
         guard var message = Self(item) else { return nil }
-        let lifecycleDate = date(event[completed ? "completedAtMs" : "startedAtMs"], milliseconds: true)
+        message.turnID = event["turnId"].string
+        if message.kind == "agentMessage" { message.streaming = !completed }
+        if message.kind == "webSearch", message.status == nil { message.status = completed ? "completed" : "inProgress" }
+        let lifecycleDate = TimelineTimestamp.date(event[completed ? "completedAtMs" : "startedAtMs"], milliseconds: true)
         if completed, message.kind != "userMessage", let lifecycleDate,
-           date(item["completedAtMs"], milliseconds: true) == nil {
+           TimelineTimestamp.date(item["completedAtMs"], milliseconds: true) == nil {
             message.timestamp = TimelineTimestamp(date: lifecycleDate)
         } else if message.timestamp == nil {
             message.timestamp = lifecycleDate.map { TimelineTimestamp(date: $0) }
@@ -235,9 +272,20 @@ public struct TimelineItem: Identifiable, Equatable, Sendable {
         return message
     }
 
-    private static func date(_ value: JSON, milliseconds: Bool = false) -> Date? {
-        guard let time = value.integer, time > 0 else { return nil }
-        return Date(timeIntervalSince1970: Double(time) / (milliseconds ? 1000 : 1))
+    private static func toolDetails(_ item: JSON, provider: String?) -> String {
+        var sections: [String] = []
+        if let provider, !provider.isEmpty { sections.append(provider) }
+        if item["arguments"] != .null { sections.append("调用参数\n" + excerpt(item["arguments"].display)) }
+        if let error = item["error"]["message"].string { sections.append("错误\n" + excerpt(error)) }
+        let output = item["result"]["content"].array ?? item["contentItems"].array ?? []
+        let text = output.lazy.compactMap { $0["text"].string }.prefix(4).map { excerpt($0) }.joined(separator: "\n")
+        if !text.isEmpty { sections.append("返回内容\n" + text) }
+        return sections.joined(separator: "\n\n")
+    }
+
+    private static func excerpt(_ text: String) -> String {
+        let end = text.index(text.startIndex, offsetBy: 4_000, limitedBy: text.endIndex) ?? text.endIndex
+        return String(text[..<end]) + (end == text.endIndex ? "" : "\n…")
     }
 }
 

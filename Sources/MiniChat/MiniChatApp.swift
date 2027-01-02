@@ -4,10 +4,56 @@ import SwiftUI
 
 @main
 struct MiniChatApp: App {
+    @StateObject private var state = WorkspaceModel()
+    @StateObject private var ui = WindowOptions()
+    @Environment(\.openWindow) private var openWindow
+
     var body: some Scene {
-        Window("Mini Chat", id: "main") { WorkspaceWindow() }
+        Window("Mini Chat", id: "main") { WorkspaceWindow(state: state, ui: ui) }
             .defaultSize(width: 1100, height: 730)
             .windowToolbarStyle(.unifiedCompact(showsTitle: false))
+            .commands {
+                CommandMenu("工作台") {
+                    Button("快速打开…") { showWorkspace(); ui.quickOpen = true }.keyboardShortcut("k")
+                    Button("任务中心") { showWorkspace(); ui.inbox = true }.keyboardShortcut("i", modifiers: [.command, .shift])
+                    Button("下一个待处理任务") {
+                        if let next = state.inbox.first(where: { $0.kind.needsAttention && $0.id != state.focusedID })
+                            ?? state.inbox.first(where: { $0.kind.needsAttention }) {
+                            showWorkspace()
+                            state.openTask(next.id)
+                        }
+                    }
+                    .keyboardShortcut("l", modifiers: [.command, .option])
+                    Button("返回原分屏") { state.returnToTaskLayout() }
+                        .keyboardShortcut("[", modifiers: [.command, .option])
+                        .disabled(state.previousTaskLayout == nil)
+                    Divider()
+                    Button(state.expandedPane ? "恢复分屏" : "放大当前分屏") { state.toggleFocusMode() }
+                        .keyboardShortcut("f", modifiers: [.command, .shift])
+                        .disabled(state.layout.panes.count < 2 || state.focusedID == nil)
+                    Button(state.primaryLayout ? "切换到网格布局" : "切换到主从布局") { state.togglePrimaryLayout() }
+                    Button("下一个分屏") { state.cyclePane() }.keyboardShortcut(.tab, modifiers: .control)
+                    Button("上一个分屏") { state.cyclePane(backwards: true) }
+                        .keyboardShortcut(.tab, modifiers: [.control, .shift])
+                    ForEach(0..<4) { index in
+                        Button("聚焦分屏 \(index + 1)") { state.focusPane(at: index) }
+                            .keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
+                            .disabled(!state.layout.panes.indices.contains(index))
+                    }
+                }
+            }
+        MenuBarExtra {
+            TaskInbox(model: state, showWindow: showWorkspace)
+        } label: {
+            let count = state.inbox.count { $0.kind.needsAttention }
+            Label(count > 0 ? String(count) : "Mini Chat", systemImage: "bubble.left.and.bubble.right")
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    private func showWorkspace() {
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
     }
 }
 
@@ -20,13 +66,20 @@ private final class WindowOptions: ObservableObject {
     @Published var name = ""
     @Published var renaming: ThreadSummary?
     @Published var showsQuota = false
+    @Published var showsHostStatus = false
     @Published var projectExpansion = ProjectExpansion()
+    @Published var quickOpen = false
+    @Published var inbox = false
+    @Published var artifact: ThreadArtifact?
+    @Published var showsAllArtifacts = false
 }
 
 @MainActor
 private struct WorkspaceWindow: View {
-    @StateObject private var state = WorkspaceModel()
-    @StateObject private var ui = WindowOptions()
+    @ObservedObject var state: WorkspaceModel
+    @ObservedObject var ui: WindowOptions
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         NavigationSplitView(columnVisibility: Binding(
@@ -39,6 +92,9 @@ private struct WorkspaceWindow: View {
             VStack(spacing: 0) {
                 if let issue = state.issue {
                     WorkspaceBanner(message: issue, icon: "exclamationmark.circle", color: .orange)
+                }
+                if let storage = state.persistenceIssue {
+                    WorkspaceBanner(message: storage, icon: "externaldrive.badge.exclamationmark", color: .orange)
                 }
                 tiledConversations
             }
@@ -53,15 +109,8 @@ private struct WorkspaceWindow: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
-                Button(action: editHost) {
-                    HStack(spacing: 5) {
-                        Circle().fill(state.online ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                        Text(state.online ? "Mac mini" : connectionStatus).lineLimit(1)
-                    }
-                    .font(.subheadline.weight(.medium))
-                }
-                .accessibilityLabel("Mac mini，\(connectionStatus)，连接设置")
-                .help("\(connectionStatus) · 主机与 SSH 设置")
+                HostStatus(monitor: state.hostMonitor, online: state.online, connectionStatus: connectionStatus,
+                           showsDetails: $ui.showsHostStatus, editHost: editHost)
                 Button {
                     state.refresh()
                     refreshOpenProjects()
@@ -70,6 +119,19 @@ private struct WorkspaceWindow: View {
                     .help("刷新会话").disabled(!state.online || state.busy)
             }
             ToolbarItemGroup(placement: .primaryAction) {
+                let attention = state.inbox.count { $0.kind.needsAttention }
+                Button { ui.inbox.toggle() } label: {
+                    Label(attention > 0 ? "待处理 \(attention)" : "任务",
+                          systemImage: attention > 0 ? "tray.full.fill" : "tray")
+                }
+                .help("查看全部会话的任务状态")
+                .popover(isPresented: $ui.inbox, arrowEdge: .bottom) { TaskInbox(model: state) }
+                if state.previousTaskLayout != nil {
+                    Button { state.returnToTaskLayout() } label: {
+                        Label("返回原分屏", systemImage: "arrow.uturn.backward")
+                    }
+                    .labelStyle(.iconOnly).help("返回查看任务之前的分屏")
+                }
                 Button { ui.showsQuota.toggle() } label: {
                     Text((state.quota.primary ?? state.quota.secondary).map { "剩余 \($0.remainingPercent)%" } ?? "额度 —")
                         .monospacedDigit()
@@ -77,6 +139,10 @@ private struct WorkspaceWindow: View {
                 .help("查看 Codex 账户限额")
                 .popover(isPresented: $ui.showsQuota, arrowEdge: .bottom) { QuotaPopover(quota: state.quota) }
                 Menu {
+                    Button(state.expandedPane ? "恢复分屏" : "放大当前分屏") { state.toggleFocusMode() }
+                        .disabled(state.layout.panes.count < 2 || state.focusedID == nil)
+                    Button(state.primaryLayout ? "网格布局" : "主从布局") { state.togglePrimaryLayout() }
+                    Divider()
                     Button("新建分屏对话") { state.newChat(split: true) }
                         .disabled(!state.online || state.busy || !state.layout.canOpenSplit)
                     if let focusedProject {
@@ -89,7 +155,11 @@ private struct WorkspaceWindow: View {
                 } label: {
                     Label("分屏", systemImage: "rectangle.split.2x1")
                 }
-                .labelStyle(.iconOnly).help("分屏")
+                .labelStyle(.iconOnly).help("分屏，也可将会话拖到这里")
+                .dropDestination(for: PaneDrag.self) { values, _ in
+                    guard let item = values.first else { return false }
+                    return state.dropThread(item.thread, pane: nil)
+                }
                 Button { state.setInspectorVisible(!state.inspectorVisible) } label: {
                     Label("检查器", systemImage: "sidebar.right")
                 }
@@ -113,6 +183,23 @@ private struct WorkspaceWindow: View {
             case .rename: renameSheet
             }
         }
+        .sheet(isPresented: $ui.quickOpen) {
+            QuickOpen(model: state, actions: quickActions) { artifact in
+                DispatchQueue.main.async { ui.artifact = artifact }
+            }
+        }
+        .sheet(item: $ui.artifact) { artifact in
+            let notice = state.hasLaterArtifact(artifact) && !state.hasCachedArtifact(artifact)
+                ? "此路径有较新的成果记录。预览读取远端当前文件。" : nil
+            ProjectFilePreview(file: ProjectFileLink(path: artifact.path), notice: notice) {
+                try await state.artifactData(artifact)
+            }
+        }
+        .onKeyPress(.escape) {
+            guard state.expandedPane else { return .ignored }
+            state.exitFocusMode()
+            return .handled
+        }
         .environment(\.openURL, OpenURLAction { url in
             ["http", "https"].contains(url.scheme ?? "") ? .systemAction : .discarded
         })
@@ -125,14 +212,53 @@ private struct WorkspaceWindow: View {
         .onChange(of: state.online) { _, online in
             if online { refreshOpenProjects() }
         }
-        .onAppear { state.connectOnLaunch() }
-        .onDisappear { state.disconnect() }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            state.hostMonitor.setActive(phase == .active)
+        }
+        .onAppear {
+            state.connectOnLaunch()
+            state.notifications.bringForward = {
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        .onDisappear { state.flushReadingPositions() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            state.flushReadingPositions()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             state.reconnectOnActivation()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
             state.reconnectOnActivation()
         }
+    }
+
+    private var quickActions: [QuickOpen.Action] {
+        var actions: [QuickOpen.Action] = [
+            .init(title: "任务中心", icon: "tray") { ui.inbox = true },
+            .init(title: "查看全部成果", icon: "doc.on.doc") {
+                ui.showsAllArtifacts = true
+                state.selectInspectorTab(.artifacts)
+                state.setInspectorVisible(true)
+            }
+        ]
+        if state.online {
+            actions.append(.init(title: "新建对话", icon: "square.and.pencil") { state.newChat() })
+            if state.layout.canOpenSplit {
+                actions.append(.init(title: "新建分屏对话", icon: "rectangle.split.2x1") { state.newChat(split: true) })
+            }
+            if let next = state.inbox.first(where: { $0.kind.needsAttention }) {
+                actions.append(.init(title: "跳到待处理会话", icon: "arrow.right.circle") { state.openTask(next.id) })
+            }
+        }
+        if state.layout.panes.count > 1 {
+            actions.append(.init(title: state.expandedPane ? "恢复分屏" : "放大当前分屏",
+                                 icon: "arrow.up.left.and.arrow.down.right") { state.toggleFocusMode() })
+            actions.append(.init(title: state.primaryLayout ? "网格布局" : "主从布局",
+                                 icon: "square.grid.2x2") { state.togglePrimaryLayout() })
+        }
+        return actions
     }
 
     private var sidebar: some View {
@@ -238,7 +364,10 @@ private struct WorkspaceWindow: View {
     }
 
     private func threadRow(_ thread: ThreadSummary, showFolder: Bool) -> some View {
-        Button { state.open(thread) } label: {
+        Button {
+            let split = NSEvent.modifierFlags.contains(.option) && state.layout.canOpenSplit
+            state.open(thread, split: split && state.layout.pane(for: thread.id) == nil)
+        } label: {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: state.approvals.contains(where: { $0.threadID == thread.id })
                       ? "exclamationmark.bubble" : "bubble")
@@ -266,6 +395,7 @@ private struct WorkspaceWindow: View {
         }
         .buttonStyle(.plain)
         .disabled(!state.online)
+        .draggable(PaneDrag(thread: thread.id))
         .contextMenu {
             Button("在分屏中打开") { state.open(thread, split: true) }
                 .disabled(!state.online || (!state.layout.canOpenSplit && state.layout.pane(for: thread.id) == nil))
@@ -309,10 +439,12 @@ private struct WorkspaceWindow: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            ConversationTiles(layout: state.layout, resize: state.resizePane) { pane in
+            ConversationTiles(layout: state.layout, resize: state.resizePane, primaryLayout: state.primaryLayout,
+                              expanded: state.expandedPane, drop: state.dropThread) { pane in
                 if let thread = pane.threadID {
                     if state.conversations[thread] != nil {
-                        ConversationPane(state: state, thread: thread, compact: panes.count > 1)
+                        ConversationPane(state: state, thread: thread, compact: panes.count > 1 && !state.expandedPane,
+                                         overview: panes.count > 1 && state.primaryLayout && pane.id != state.layout.focusedPaneID)
                             .id(thread)
                     } else {
                         restoringPane(pane, thread: thread)
@@ -400,6 +532,18 @@ private struct WorkspaceWindow: View {
                 } else {
                     ContentUnavailableView("打开一个项目对话", systemImage: "folder")
                 }
+            case .artifacts:
+                HStack {
+                    Toggle("所有会话", isOn: $ui.showsAllArtifacts).toggleStyle(.checkbox)
+                    Spacer()
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                ArtifactsView(model: state, entries: state.allArtifacts.filter {
+                    ui.showsAllArtifacts || $0.thread == state.focusedID
+                }, open: { ui.artifact = $0 }, reveal: { artifact in
+                    state.openTask(artifact.thread)
+                    state.jump(to: artifact.item, thread: artifact.thread)
+                })
             case .plan:
                 let plan = conversation?.plan ?? []
                 if plan.isEmpty {
@@ -487,6 +631,7 @@ struct TimelineRow: View {
     let item: TimelineItem
     let images: ConversationImageContext
     let compact: Bool
+    var live = false
     private var isCommand: Bool { item.kind == "commandExecution" }
     private var isDialogue: Bool { ["userMessage", "agentMessage", "imageGeneration"].contains(item.kind) }
 
@@ -502,7 +647,12 @@ struct TimelineRow: View {
                             .help(timestamp.approximate ? "近似时间" : label)
                     }
                 }
-                if !item.text.isEmpty { MessageContent(source: item.text, images: images).equatable() }
+                if live && item.text.utf8.count > 8_192 {
+                    Text("正在输出 · 显示最新内容").font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: String(decoding: item.text.utf8.suffix(4_096), as: UTF8.self)).textSelection(.enabled)
+                } else if !item.text.isEmpty {
+                    MessageContent(source: item.text, images: images).equatable()
+                }
                 ForEach(item.images.indices, id: \.self) { index in
                     images.preview(item.images[index])
                 }
@@ -545,6 +695,7 @@ struct TimelineRow: View {
         case "completed": return "完成"
         case "failed": return "失败"
         case "declined": return "已拒绝"
+        case "interrupted": return "已中断"
         default: return status
         }
     }

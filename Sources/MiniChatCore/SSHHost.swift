@@ -116,7 +116,7 @@ public struct HostProfile: Codable, Hashable, Sendable {
         }
     }
 
-    func fetchConversationImage(path: String, project: String) async throws -> Data {
+    package func fetchConversationImage(path: String, project: String) async throws -> Data {
         guard !path.isEmpty, path.isPrintablePath, project.isPrintablePath else {
             throw ClientError.invalid("图片路径无效。")
         }
@@ -261,19 +261,25 @@ private final class SSHProcess {
 public final class HostConnection {
     public let transport: SocketTransport
     private let ssh: SSHProcess
+    private let metricsArguments: [String]
 
-    private init(transport: SocketTransport, ssh: SSHProcess) {
+    private init(transport: SocketTransport, ssh: SSHProcess, metricsArguments: [String]) {
         self.transport = transport
         self.ssh = ssh
+        self.metricsArguments = metricsArguments
     }
 
     public static func open(_ profile: HostProfile) async throws -> HostConnection {
         let directory = URL(fileURLWithPath: "/tmp/mc-" + UUID().uuidString.prefix(16))
         let socket = directory.appendingPathComponent("rpc.sock").path
+        let control = directory.appendingPathComponent("control.sock").path
         let arguments = try profile.arguments(beforeHost: [
-            "-N", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindMask=0177",
+            "-N", "-M", "-S", control, "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindMask=0177",
             "-L", socket + ":" + profile.socketPath
         ])
+        let metricsArguments = try profile.arguments(
+            beforeHost: ["-S", control, "-o", "ControlMaster=no", "-o", "ProxyCommand=/usr/bin/false"],
+            command: "/bin/sh -c " + HostMetrics.sampleScript.shellQuoted)
         let ssh = try SSHProcess(arguments: arguments, directory: directory)
         do {
             for _ in 0..<64 {
@@ -282,7 +288,8 @@ public final class HostConnection {
                 }
                 if FileManager.default.fileExists(atPath: socket) {
                     do {
-                        return HostConnection(transport: try await SocketTransport.connect(path: socket), ssh: ssh)
+                        return HostConnection(transport: try await SocketTransport.connect(path: socket), ssh: ssh,
+                                              metricsArguments: metricsArguments)
                     } catch {
                         throw ClientError.connection(ssh.failure(or: error.localizedDescription))
                     }
@@ -294,6 +301,22 @@ public final class HostConnection {
             ssh.stop()
             throw error
         }
+    }
+
+    package func readMetrics() async throws -> HostMetrics {
+        try Task.checkCancellation()
+        let sampler = try SSHProcess(arguments: metricsArguments, captureOutput: true)
+        defer { sampler.stop() }
+        for _ in 0..<60 {
+            if !sampler.process.isRunning {
+                guard sampler.process.terminationStatus == 0, let sample = try HostMetrics(output: sampler.output()) else {
+                    throw ClientError.connection("远程主机状态暂时不可用。")
+                }
+                return sample
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw ClientError.timeout("读取主机状态")
     }
 
     public func close() {

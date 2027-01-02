@@ -6,6 +6,8 @@ struct ConversationState {
     var thread: ThreadSummary
     let draftID = UUID()
     var items: [TimelineItem] = []
+    var latestProgressItemID: String?
+    var lastTurnEnd: (id: String?, date: Date)?
     var diff = ""
     var plan: [JSON] = []
     var nextHistory: String?
@@ -19,6 +21,7 @@ struct ConversationState {
     var access: AccessMode = .readOnly
     var usage: ContextUsage?
     var waitingForApproval = false
+    var waitingForInput = false
     var issue: String?
 
     var isSendingAttachments: Bool { outbox.contains { $0.delivery == .sending && !$0.attachments.isEmpty } }
@@ -33,7 +36,7 @@ struct ProjectThreadPage {
 }
 
 enum InspectorTab: String, Codable, CaseIterable, Identifiable {
-    case changes = "变更", files = "文件", plan = "计划"
+    case changes = "变更", files = "文件", plan = "计划", artifacts = "成果"
     var id: String { rawValue }
 }
 
@@ -42,6 +45,7 @@ private struct SavedWorkspace: Codable {
     let sidebarVisible: Bool
     let inspectorVisible: Bool
     let inspectorTab: InspectorTab
+    let primaryLayout: Bool?
 }
 
 @MainActor
@@ -60,6 +64,24 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var inspectorTab = InspectorTab.changes
     @Published private(set) var restoreIssues: [String: String] = [:]
     @Published private(set) var approvals: [Approval] = []
+    @Published private(set) var questions: [ConversationQuestion] = []
+    @Published private(set) var primaryLayout = false
+    @Published private(set) var expandedPane = false
+    @Published private(set) var previousTaskLayout: ConversationLayout?
+    @Published private(set) var records: [String: WorkspacePersistence.Record] = [:]
+    @Published private(set) var notificationEnabled = false
+    @Published private(set) var messageJump: MessageJump?
+    @Published private(set) var persistenceIssue: String?
+    private var store: WorkspacePersistence?
+    private var readingPositions: [String: String] = [:]
+    private var readingSave: Task<Void, Never>?
+    let notifications = WorkspaceNotifications()
+
+    struct MessageJump: Equatable {
+        let thread: String
+        var item: String?
+        let sequence = UUID()
+    }
     @Published private(set) var responding: Set<String> = []
     @Published private(set) var activity: [String: String] = [:]
     @Published private(set) var models: [JSON] = []
@@ -74,6 +96,7 @@ final class WorkspaceModel: ObservableObject {
     @Published private(set) var projectMapping: ProjectFolderMapping?
     @Published private(set) var cwd = ""
     @Published private(set) var compacting: Set<String> = []
+    let hostMonitor = HostMonitor()
 
     private var tunnel: HostConnection?
     private var rpc: RPCClient?
@@ -85,6 +108,10 @@ final class WorkspaceModel: ObservableObject {
     private var statusRevision: [String: Int] = [:]
     private var freshCompactionUsage: Set<String> = []
     private var quotaUpdated = false
+    private var backgroundSubscriptions: Set<String> = []
+    private var liveFlags: [String: [JSON]] = [:]
+    private var unrestoredComposer: Set<String> = []
+    private var artifactCaptures: [String: Task<Void, Never>] = [:]
     private let profileKey = "MiniChat.host.v2"
     private let defaults: UserDefaults
 
@@ -98,11 +125,16 @@ final class WorkspaceModel: ObservableObject {
         profile = saved.flatMap { try? JSONDecoder().decode(HostProfile.self, from: $0) } ?? HostProfile()
         loadProjects()
         loadWorkspace(migrate: true)
+        loadContinuity()
+        notificationEnabled = defaults.bool(forKey: "MiniChat.taskNotifications")
+        notifications.open = { [weak self] thread in self?.openTask(thread) }
     }
 
     func setProfile(_ new: HostProfile) {
         guard new != profile else { return }
+        flushReadingPositions()
         disconnect()
+        hostMonitor.clearSample()
         profile = new
         defaults.set(try? JSONEncoder().encode(new), forKey: profileKey)
         threads = []
@@ -117,6 +149,7 @@ final class WorkspaceModel: ObservableObject {
         nextSession = nil
         loadProjects()
         loadWorkspace()
+        loadContinuity()
     }
 
     private var projectKey: String { "MiniChat.projects.\(profile.user)@\(profile.address):\(profile.port)" }
@@ -127,27 +160,50 @@ final class WorkspaceModel: ObservableObject {
     }
     private var connectionKey: String { workspaceKey + ".connected" }
 
+    private func accessKey(_ thread: String) -> String { workspaceKey + ".access." + thread }
+
+    private func makeConversation(_ thread: ThreadSummary) -> ConversationState {
+        let access = defaults.string(forKey: accessKey(thread.id)).flatMap(AccessMode.init(rawValue:)) ?? .readOnly
+        var conversation = ConversationState(thread: thread, access: access)
+        if let store, let record = records[thread.id] {
+            conversation.draft = record.draft
+            do {
+                conversation.attachments = try store.restore(record.attachments)
+                conversation.outbox = try record.outbox.map { try store.restore($0) }
+                if conversation.outbox.contains(where: { $0.delivery == .uncertain }) { uncertain.insert(thread.id) }
+            } catch {
+                unrestoredComposer.insert(thread.id)
+                conversation.attachmentIssue = "无法恢复队列附件。\(error.localizedDescription)"
+            }
+        }
+        return conversation
+    }
+
     private func loadWorkspace(migrate: Bool = false) {
+        expandedPane = false
+        previousTaskLayout = nil
         if let data = defaults.data(forKey: workspaceKey),
            let saved = try? JSONDecoder().decode(SavedWorkspace.self, from: data) {
             layout = ConversationLayout(snapshot: saved.layout)
             sidebarVisible = saved.sidebarVisible
             inspectorVisible = saved.inspectorVisible
             inspectorTab = saved.inspectorTab
+            primaryLayout = saved.primaryLayout ?? false
             return
         }
         layout = ConversationLayout()
         sidebarVisible = true
         inspectorVisible = true
         inspectorTab = .changes
+        primaryLayout = false
         if migrate, let thread = defaults.string(forKey: recentThreadKey), !thread.isEmpty {
             updateLayout { $0.open(thread) }
         }
     }
 
     private func saveWorkspace() {
-        let saved = SavedWorkspace(layout: layout.snapshot, sidebarVisible: sidebarVisible,
-                                   inspectorVisible: inspectorVisible, inspectorTab: inspectorTab)
+        let saved = SavedWorkspace(layout: (previousTaskLayout ?? layout).snapshot, sidebarVisible: sidebarVisible,
+                                   inspectorVisible: inspectorVisible, inspectorTab: inspectorTab, primaryLayout: primaryLayout)
         if let data = try? JSONEncoder().encode(saved) { defaults.set(data, forKey: workspaceKey) }
     }
 
@@ -275,6 +331,7 @@ final class WorkspaceModel: ObservableObject {
         let previous = focusedID
         if layout.panes.count < 2, updated.panes.count > 1 { inspectorVisible = false }
         layout = updated
+        if layout.panes.count < 2 || layout.focusedThreadID == nil { expandedPane = false }
         if focusedID != previous, let path = selected?.cwd { rememberFolderPickerPath(path) }
         if !restoreIssues.isEmpty {
             restoreIssues = restoreIssues.filter { updated.pane(for: $0.key) != nil }
@@ -287,7 +344,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func show(_ thread: ThreadSummary, split: Bool) {
-        if conversations[thread.id] == nil { conversations[thread.id] = ConversationState(thread: thread) }
+        if conversations[thread.id] == nil { conversations[thread.id] = makeConversation(thread) }
         updateLayout { $0.open(thread.id, inSplit: split) }
     }
 
@@ -372,7 +429,9 @@ final class WorkspaceModel: ObservableObject {
                 await restoreWorkspace(client)
                 if await client.isOpen, rpc === client, !Task.isCancelled {
                     phase = .online
+                    hostMonitor.setConnection(peer)
                     readyAt = .now
+                    Task { await self.discoverBackgroundTasks(client) }
                     for thread in Array(conversations.keys) { dispatchNext(thread) }
                     if let catalog = try? await client.request("model/list", ["limit": 100]), rpc === client {
                         models = catalog["data"].array ?? []
@@ -444,10 +503,16 @@ final class WorkspaceModel: ObservableObject {
     }
 
     private func lostConnection() {
+        hostMonitor.setConnection(nil)
         busy = false
         busyThreads = []
         resumed = []
         approvals = []
+        questions = []
+        liveFlags = [:]
+        backgroundSubscriptions = []
+        for task in artifactCaptures.values { task.cancel() }
+        artifactCaptures = [:]
         responding = []
         quota = AccountQuota.fromSnapshot(.null)
         quotaUpdated = false
@@ -456,6 +521,7 @@ final class WorkspaceModel: ObservableObject {
         for path in Array(projectPages.keys) { projectPages[path]?.request = nil }
         for thread in Array(conversations.keys) {
             conversations[thread]?.waitingForApproval = false
+            conversations[thread]?.waitingForInput = false
             if let sending = conversations[thread]?.outbox.first(where: { $0.delivery == .sending }) {
                 setDelivery(thread, sending.id, inFlight.contains(thread) ? .uncertain : .queued)
             }
@@ -484,12 +550,18 @@ final class WorkspaceModel: ObservableObject {
     private func observeListStatus(_ thread: ThreadSummary, revisions: [String: Int]) {
         guard revisions[thread.id] == statusRevision[thread.id], !inFlight.contains(thread.id),
               !compacting.contains(thread.id) else { return }
+        var flags: [JSON] = []
+        if thread.waiting { flags.append("waitingOnApproval") }
+        if thread.waitingForInput == true { flags.append("waitingOnUserInput") }
+        liveFlags[thread.id] = flags
+        conversations[thread.id]?.waitingForApproval = thread.waiting
+        conversations[thread.id]?.waitingForInput = thread.waitingForInput == true
         if thread.status == "active" { activity[thread.id] = activity[thread.id] ?? "" }
         else { activity.removeValue(forKey: thread.id) }
     }
 
     private func knownThread(_ id: String) -> ThreadSummary? {
-        if let summary = conversations[id]?.thread ?? threads.first(where: { $0.id == id }) { return summary }
+        if let summary = conversations[id]?.thread ?? threads.first(where: { $0.id == id }) ?? records[id]?.summary { return summary }
         return projectPages.values.lazy.compactMap { $0.rows.first(where: { $0.id == id }) }.first
     }
 
@@ -521,7 +593,10 @@ final class WorkspaceModel: ObservableObject {
 
     func refresh(append: Bool = false) {
         guard let rpc, online, !busy, !append || nextSession != nil else { return }
-        perform(rpc) { try await self.loadThreads(rpc, append: append) }
+        perform(rpc) {
+            try await self.loadThreads(rpc, append: append)
+            if !append { await self.discoverBackgroundTasks(rpc) }
+        }
     }
 
     func open(_ thread: ThreadSummary, split: Bool = false) {
@@ -551,16 +626,21 @@ final class WorkspaceModel: ObservableObject {
         }
         let merged = saveSummary(summary)
         if conversations[thread] == nil {
-            conversations[thread] = ConversationState(thread: merged)
+            conversations[thread] = makeConversation(merged)
             if focusedID == thread { rememberFolderPickerPath(merged.cwd) }
         }
         if revision == statusRevision[thread] {
             if summary.status == "active" { activity[thread] = activity[thread] ?? "" }
             else { activity.removeValue(forKey: thread) }
             conversations[thread]?.waitingForApproval = summary.waiting
+            conversations[thread]?.waitingForInput = summary.waitingForInput == true
         }
         if activity[thread] != nil { try await resume(thread, client: client) }
         try await loadHistory(thread, client: client)
+        if let saved = readingAnchor(thread), layout.pane(for: thread) != nil {
+            try await loadUntilVisible(saved, thread: thread, client: client)
+        }
+        reconcileDelivery(thread)
     }
 
     private func resume(_ thread: String, client: RPCClient) async throws {
@@ -613,9 +693,16 @@ final class WorkspaceModel: ObservableObject {
                 stored.timestamp = TimelineTimestamp.preferred(item.timestamp, fallback: live.timestamp)
                 return stored
             } + conversation.items.filter { known.insert($0.id).inserted }
-            if revision == statusRevision[thread],
-               let active = turns.first(where: { $0["status"] == "inProgress" })?["id"].string {
-                activity[thread] = active
+            if revision == statusRevision[thread], let newest = turns.first {
+                if let active = turns.first(where: { $0["status"] == "inProgress" })?["id"].string {
+                    activity[thread] = active
+                }
+                let turnID = newest["id"].string
+                if let end = TimelineTimestamp.date(newest["completedAt"]) {
+                    conversation.lastTurnEnd = (turnID, end)
+                } else if turnID != conversation.lastTurnEnd?.id {
+                    conversation.lastTurnEnd = nil
+                }
             }
             if conversation.diff.isEmpty, let newest = turns.first {
                 conversation.diff = (newest["items"].array ?? []).flatMap { $0["changes"].array ?? [] }
@@ -624,6 +711,7 @@ final class WorkspaceModel: ObservableObject {
         }
         conversation.nextHistory = data["nextCursor"].string
         conversations[thread] = conversation
+        indexArtifacts(history, thread: thread)
         restoreIssues.removeValue(forKey: thread)
     }
 
@@ -656,7 +744,10 @@ final class WorkspaceModel: ObservableObject {
 
     func binding<Value>(_ thread: String, _ key: WritableKeyPath<ConversationState, Value>, default fallback: Value) -> Binding<Value> {
         Binding(get: { self.conversations[thread]?[keyPath: key] ?? fallback },
-                set: { self.conversations[thread]?[keyPath: key] = $0 })
+                set: { value in
+                    self.conversations[thread]?[keyPath: key] = value
+                    if key == \ConversationState.draft { self.saveComposer(thread) }
+                })
     }
 
     func chooseModel(_ model: String, for thread: String) {
@@ -664,6 +755,14 @@ final class WorkspaceModel: ObservableObject {
         conversation.model = model
         conversation.effort = ""
         conversations[thread] = conversation
+    }
+
+    func chooseAccess(_ access: AccessMode, for thread: String) {
+        guard conversations[thread] != nil else { return }
+        let key = accessKey(thread)
+        if access == .readOnly { defaults.removeObject(forKey: key) }
+        else { defaults.set(access.rawValue, forKey: key) }
+        conversations[thread]?.access = access
     }
 
     func addAttachments(_ sources: [AttachmentSource], to thread: String) {
@@ -714,16 +813,18 @@ final class WorkspaceModel: ObservableObject {
                 conversation.attachmentIssue = notices.count > 1 ? "\(notice) 另有 \(notices.count - 1) 个附件未添加。" : notice
             }
             conversations[thread] = conversation
+            saveComposer(thread)
         }
     }
 
     func removeAttachment(_ id: DraftAttachment.ID, from thread: String) {
         conversations[thread]?.attachments.removeAll { $0.id == id }
         conversations[thread]?.attachmentIssue = nil
+        saveComposer(thread)
     }
 
     func canSend(_ thread: String) -> Bool {
-        guard let conversation = conversations[thread] else { return false }
+        guard let conversation = conversations[thread], !unrestoredComposer.contains(thread) else { return false }
         return conversation.attachmentImports == 0
             && (!conversation.attachments.isEmpty || !conversation.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
@@ -745,6 +846,10 @@ final class WorkspaceModel: ObservableObject {
         conversations[thread]?.draft = ""
         conversations[thread]?.attachments = []
         conversations[thread]?.attachmentIssue = nil
+        guard saveComposer(thread) else {
+            conversations[thread] = conversation
+            return
+        }
         dispatchNext(thread)
     }
 
@@ -763,13 +868,15 @@ final class WorkspaceModel: ObservableObject {
         guard var conversation = conversations[thread],
               let index = conversation.outbox.firstIndex(where: { $0.id == id }),
               [.queued, .paused].contains(conversation.outbox[index].delivery) else { return }
-        let message = conversation.outbox.remove(at: index)
-        if conversation.draft.isEmpty, conversation.attachments.isEmpty, conversation.attachmentImports == 0 {
-            conversation.draft = message.text
-            conversation.attachments = message.attachments
+        guard conversation.draft.isEmpty, conversation.attachments.isEmpty, conversation.attachmentImports == 0 else {
+            conversations[thread]?.issue = "输入框已有草稿，可在队列内直接编辑这条消息。"
+            return
         }
+        let message = conversation.outbox.remove(at: index)
+        conversation.draft = message.text
+        conversation.attachments = message.attachments
         conversations[thread] = conversation
-        dispatchNext(thread)
+        if saveComposer(thread) { dispatchNext(thread) }
     }
 
     func retry(_ id: PendingMessage.ID, thread: String) {
@@ -787,7 +894,7 @@ final class WorkspaceModel: ObservableObject {
 
     private func dispatch(_ message: PendingMessage, thread: String, client: RPCClient, steering turn: String?) {
         let remote = profile
-        setDelivery(thread, message.id, .sending)
+        guard setDelivery(thread, message.id, .sending) else { return }
         perform(client, thread: thread) {
             do {
                 try await self.resume(thread, client: client)
@@ -834,6 +941,10 @@ final class WorkspaceModel: ObservableObject {
             activity[thread] = ""
         }
 
+        guard saveComposer(thread) else {
+            if turn == nil, activity[thread] == "" { activity.removeValue(forKey: thread) }
+            throw ClientError.invalid("发送前无法保存本地队列。")
+        }
         inFlight.insert(thread)
         do {
             let reply = try await client.request(turn == nil ? "turn/start" : "turn/steer",
@@ -844,6 +955,7 @@ final class WorkspaceModel: ObservableObject {
                 activity[thread] = started
             }
             conversations[thread]?.outbox.removeAll { $0.id == message.id }
+            saveComposer(thread)
             recordPreview(thread, text: message.preview)
         } catch {
             guard rpc === client else { return }
@@ -858,10 +970,14 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
-    private func setDelivery(_ thread: String, _ id: PendingMessage.ID, _ delivery: PendingMessage.Delivery) {
-        if let index = conversations[thread]?.outbox.firstIndex(where: { $0.id == id }) {
-            conversations[thread]?.outbox[index].delivery = delivery
-        }
+    @discardableResult
+    private func setDelivery(_ thread: String, _ id: PendingMessage.ID, _ delivery: PendingMessage.Delivery) -> Bool {
+        guard let index = conversations[thread]?.outbox.firstIndex(where: { $0.id == id }),
+              let previous = conversations[thread]?.outbox[index].delivery else { return false }
+        conversations[thread]?.outbox[index].delivery = delivery
+        if saveComposer(thread) { return true }
+        if delivery == .sending { conversations[thread]?.outbox[index].delivery = previous }
+        return false
     }
 
     private func recordPreview(_ thread: String, text: String) {
@@ -879,6 +995,9 @@ final class WorkspaceModel: ObservableObject {
                 self.conversations[thread]?.issue = "远端已有一轮在运行，完成后可重新发送。"
                 return
             }
+            try await self.loadHistory(thread, client: rpc)
+            guard self.rpc === rpc else { return }
+            self.reconcileDelivery(thread)
             self.uncertain.remove(thread)
             self.activity.removeValue(forKey: thread)
             if let message = self.conversations[thread]?.outbox.first(where: { $0.delivery == .uncertain }) {
@@ -1022,11 +1141,10 @@ final class WorkspaceModel: ObservableObject {
         return try await readProjectFile(root: root, path: link.path, client: rpc)
     }
 
-    private func readProjectFile(root: String, path: String, client: RPCClient) async throws -> Data {
+    private func readProjectFile(root: String, path: String, client: RPCClient, limit: Int = 8 * 1024 * 1024) async throws -> Data {
         let entry = try await checkProjectPath(root: root, path: path, client: client)
-        let limit = 8 * 1024 * 1024
         guard entry.metadata["isFile"].bool == true, let size = entry.metadata["sizeBytes"].integer, size <= limit else {
-            throw ClientError.invalid("此版本只能读取大小已知且不超过 8 MB 的普通文件。")
+            throw ClientError.invalid("只能读取大小已知且不超过 \(limit / (1024 * 1024)) MB 的普通文件。")
         }
         let response = try await client.request("fs/readFile", ["path": .string(entry.path)])
         guard rpc === client else { throw ClientError.connection("连接已变更，请重新打开文件。") }
@@ -1093,6 +1211,11 @@ final class WorkspaceModel: ObservableObject {
             if let approval = Approval(id: requestID, method: method, payload: payload) {
                 approvals.removeAll { $0.id == approval.id }
                 approvals.append(approval)
+                notifyTask(approval.threadID, reason: "等待审批")
+            } else if let question = ConversationQuestion(id: requestID, method: method, payload: payload) {
+                questions.removeAll { $0.id == question.id }
+                questions.append(question)
+                notifyTask(question.threadID, reason: "等待回答")
             } else {
                 issue = "当前版本尚未接入远端请求 \(method)。"
                 Task { try? await client.declineUnsupported(id: requestID) }
@@ -1111,6 +1234,7 @@ final class WorkspaceModel: ObservableObject {
         case "serverRequest/resolved":
             let key = data["requestId"].display
             approvals.removeAll { $0.id == key }
+            questions.removeAll { $0.id == key }
             responding.remove(key)
             return
         default: break
@@ -1128,24 +1252,38 @@ final class WorkspaceModel: ObservableObject {
         case "turn/started":
             statusRevision[thread, default: 0] += 1
             activity[thread] = data["turn"]["id"].string ?? ""
+            conversations[thread]?.lastTurnEnd = nil
         case "turn/completed":
             if let active = activity[thread], !active.isEmpty, let finished = data["turn"]["id"].string, finished != active { return }
             statusRevision[thread, default: 0] += 1
             activity.removeValue(forKey: thread)
+            let turn = data["turn"]
+            conversations[thread]?.lastTurnEnd = (turn["id"].string, TimelineTimestamp.date(turn["completedAt"]) ?? .now)
             responding.subtract(approvals.filter { $0.threadID == thread }.map(\.id))
+            responding.subtract(questions.filter { $0.threadID == thread }.map(\.id))
+            questions.removeAll { $0.threadID == thread }
             approvals.removeAll { $0.threadID == thread }
             conversations[thread]?.waitingForApproval = false
+            conversations[thread]?.waitingForInput = false
             if compacting.remove(thread) != nil, freshCompactionUsage.remove(thread) == nil,
                data["turn"]["status"] == "completed" {
                 conversations[thread]?.usage = nil
             }
-            if let message = data["turn"]["error"]["message"].string { conversations[thread]?.issue = message }
+            if let message = turn["error"]["message"].string { conversations[thread]?.issue = message }
+            if let status = turn["status"].string, status == "completed" || status == "failed" {
+                recordActivity(thread, turn: turn["id"].string, status: status,
+                               date: TimelineTimestamp.date(turn["completedAt"]) ?? .now)
+            }
+            liveFlags.removeValue(forKey: thread)
+            if turn["status"] == "completed" { captureArtifacts(thread, turn: turn["id"].string) }
             dispatchNext(thread)
         case "item/started", "item/completed":
-            guard conversations[thread] != nil,
-                  let item = TimelineItem.notification(data, completed: name == "item/completed") else { return }
+            guard let item = TimelineItem.notification(data, completed: name == "item/completed") else { return }
+            if name == "item/completed" { indexArtifacts([item], thread: thread) }
+            guard conversations[thread] != nil else { return }
             upsert(item, thread: thread)
             if item.kind == "userMessage" { recordPreview(thread, text: item.text) }
+            else if item.kind != "reasoning" { recordProgressItem(item.id, thread: thread) }
         case "item/agentMessage/delta", "item/commandExecution/outputDelta":
             guard conversations[thread] != nil, let id = data["itemId"].string, let delta = data["delta"].string else { return }
             let isCommand = name == "item/commandExecution/outputDelta"
@@ -1154,10 +1292,14 @@ final class WorkspaceModel: ObservableObject {
                     conversations[thread]?.items[index].text += delta
                 }
             } else {
-                conversations[thread]?.items.append(TimelineItem(id: id, kind: isCommand ? "commandExecution" : "agentMessage",
-                                                     title: isCommand ? "执行命令" : "Codex", text: delta,
-                                                     timestamp: TimelineTimestamp(date: .now, approximate: true)))
+                var item = TimelineItem(id: id, kind: isCommand ? "commandExecution" : "agentMessage",
+                                        title: isCommand ? "执行命令" : "Codex", text: delta,
+                                        timestamp: TimelineTimestamp(date: .now, approximate: true))
+                item.turnID = data["turnId"].string
+                item.streaming = !isCommand
+                conversations[thread]?.items.append(item)
             }
+            recordProgressItem(id, thread: thread)
         case "turn/diff/updated":
             conversations[thread]?.diff = data["diff"].string ?? ""
         case "turn/plan/updated":
@@ -1169,8 +1311,16 @@ final class WorkspaceModel: ObservableObject {
             }
         case "thread/status/changed":
             statusRevision[thread, default: 0] += 1
-            conversations[thread]?.waitingForApproval = data["status"]["activeFlags"].array?.contains("waitingOnApproval") == true
-            if data["status"]["type"] == "active" { activity[thread] = activity[thread] ?? "" }
+            let flags = data["status"]["activeFlags"].array ?? []
+            liveFlags[thread] = flags
+            conversations[thread]?.waitingForApproval = flags.contains("waitingOnApproval")
+            conversations[thread]?.waitingForInput = flags.contains("waitingOnUserInput")
+            if data["status"]["type"] == "active" {
+                activity[thread] = activity[thread] ?? ""
+                if online, !resumed.contains(thread), !busyThreads.contains(thread), let rpc {
+                    Task { await subscribeBackground(thread, client: rpc) }
+                }
+            }
             else if !inFlight.contains(thread), activity[thread]?.isEmpty != false {
                 activity.removeValue(forKey: thread)
                 dispatchNext(thread)
@@ -1183,12 +1333,21 @@ final class WorkspaceModel: ObservableObject {
         }
     }
 
+    private func recordProgressItem(_ id: String, thread: String) {
+        if conversations[thread]?.latestProgressItemID != id {
+            conversations[thread]?.latestProgressItemID = id
+        }
+    }
+
     private func upsert(_ item: TimelineItem, thread: String) {
         if let index = conversations[thread]?.items.firstIndex(where: { $0.id == item.id }) {
             var updated = item
             if let previous = conversations[thread]?.items[index] {
                 if updated.text.isEmpty { updated.text = previous.text }
                 if updated.images.isEmpty { updated.images = previous.images }
+                updated.commandActivity = updated.commandActivity ?? previous.commandActivity
+                updated.turnID = updated.turnID ?? previous.turnID
+                updated.clientMessageID = updated.clientMessageID ?? previous.clientMessageID
                 updated.timestamp = item.kind == "userMessage"
                     ? TimelineTimestamp.preferred(previous.timestamp, fallback: item.timestamp)
                     : TimelineTimestamp.preferred(item.timestamp, fallback: previous.timestamp)
@@ -1197,5 +1356,509 @@ final class WorkspaceModel: ObservableObject {
         } else {
             conversations[thread]?.items.append(item)
         }
+    }
+}
+
+extension WorkspaceModel {
+    func togglePrimaryLayout() {
+        primaryLayout.toggle()
+        expandedPane = false
+        saveWorkspace()
+    }
+
+    func toggleFocusMode() {
+        guard layout.panes.count > 1, focusedID != nil else { return }
+        expandedPane.toggle()
+    }
+
+    func exitFocusMode() {
+        expandedPane = false
+    }
+
+    func focusPane(at index: Int) {
+        guard layout.panes.indices.contains(index) else { return }
+        updateLayout { $0.focus($0.panes[index].id) }
+    }
+
+    func cyclePane(backwards: Bool = false) {
+        guard let index = layout.panes.firstIndex(where: { $0.id == layout.focusedPaneID }),
+              layout.panes.count > 1 else { return }
+        let count = layout.panes.count
+        focusPane(at: (index + (backwards ? count - 1 : 1)) % count)
+    }
+
+    func dropThread(_ thread: String, pane: ConversationLayout.Pane.ID?) -> Bool {
+        guard let summary = knownThread(thread), let rpc, online else { return false }
+        if let pane {
+            if conversations[thread] == nil { conversations[thread] = makeConversation(summary) }
+            updateLayout { $0.place(thread, in: pane) }
+            if !busyThreads.contains(thread) {
+                perform(rpc, thread: thread, synchronizesHistory: true) { try await self.restore(thread, client: rpc) }
+            }
+        } else {
+            if layout.pane(for: thread) != nil { focus(thread) }
+            else if layout.canOpenSplit { open(summary, split: true) }
+            else { return false }
+        }
+        return true
+    }
+
+    private func loadContinuity() {
+        readingSave?.cancel()
+        readingPositions = [:]
+        records = [:]
+        unrestoredComposer = []
+        persistenceIssue = nil
+        let storageKey = workspaceKey + ".storage"
+        let id = defaults.string(forKey: storageKey).flatMap(UUID.init(uuidString:)) ?? UUID()
+        defaults.set(id.uuidString, forKey: storageKey)
+        let persistence = WorkspacePersistence(id: id)
+        do {
+            records = try persistence.load()
+            store = persistence
+        } catch {
+            store = nil
+            persistenceIssue = "本地工作记录无法读取。\(error.localizedDescription)"
+        }
+        for (thread, record) in records where record.summary != nil &&
+            (!record.draft.isEmpty || !record.attachments.isEmpty || !record.outbox.isEmpty) {
+            if let summary = record.summary { conversations[thread] = makeConversation(summary) }
+        }
+    }
+
+    private func writeRecords(_ next: [String: WorkspacePersistence.Record]) -> Bool {
+        guard let store else { return false }
+        do {
+            try store.write(next)
+            persistenceIssue = nil
+            if records != next { records = next }
+            return true
+        } catch {
+            persistenceIssue = "无法保存本地工作记录。\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func updateRecord(_ thread: String, _ edit: (inout WorkspacePersistence.Record) -> Void) {
+        var entry = records[thread] ?? WorkspacePersistence.Record()
+        edit(&entry)
+        if let summary = knownThread(thread) { entry.summary = summary }
+        guard entry != records[thread] else { return }
+        var next = records
+        next[thread] = entry.isEmpty ? nil : entry
+        _ = writeRecords(next)
+    }
+
+    @discardableResult
+    private func saveComposer(_ thread: String) -> Bool {
+        guard let store, let conversation = conversations[thread], !unrestoredComposer.contains(thread) else { return false }
+        do {
+            let previous = records[thread] ?? WorkspacePersistence.Record()
+            var record = previous
+            record.summary = conversation.thread
+            record.draft = conversation.draft
+            record.attachments = try store.save(conversation.attachments)
+            record.outbox = try conversation.outbox.map { try store.save($0) }
+            let oldIDs = Set((previous.attachments + previous.outbox.flatMap(\.attachments)).map(\.id))
+            let newIDs = Set((record.attachments + record.outbox.flatMap(\.attachments)).map(\.id))
+            var next = records
+            next[thread] = record.isEmpty ? nil : record
+            guard writeRecords(next) else { return false }
+            store.discard(oldIDs.subtracting(newIDs))
+            return true
+        } catch {
+            persistenceIssue = "无法保存草稿或附件。\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func readingAnchor(_ thread: String) -> String? {
+        let item = readingPositions[thread] ?? records[thread]?.reading
+        return item == "" ? nil : item
+    }
+
+    func rememberReading(_ item: String?, thread: String) {
+        let marker = item ?? ""
+        guard readingPositions[thread] != marker else { return }
+        readingPositions[thread] = marker
+        readingSave?.cancel()
+        readingSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            self?.flushReadingPositions()
+        }
+    }
+
+    func flushReadingPositions() {
+        readingSave?.cancel()
+        readingSave = nil
+        guard !readingPositions.isEmpty else { return }
+        var next = records
+        for (thread, item) in readingPositions {
+            guard let summary = knownThread(thread) else { continue }
+            var entry = next[thread] ?? WorkspacePersistence.Record()
+            entry.summary = summary
+            entry.reading = item.isEmpty ? nil : item
+            next[thread] = entry.isEmpty ? nil : entry
+        }
+        if next != records { _ = writeRecords(next) }
+    }
+
+    private func loadUntilVisible(_ item: String, thread: String, client: RPCClient) async throws {
+        while rpc === client, !Task.isCancelled,
+              let conversation = conversations[thread],
+              !conversation.items.contains(where: { $0.id == item }), let cursor = conversation.nextHistory {
+            try await loadHistory(thread, client: client, older: true)
+            if conversations[thread]?.nextHistory == cursor { break }
+        }
+    }
+
+    func editQueued(_ id: UUID, text: String, thread: String) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let index = conversations[thread]?.outbox.firstIndex(where: { $0.id == id }),
+              let message = conversations[thread]?.outbox[index],
+              [.paused, .queued].contains(message.delivery), cleaned.utf8.count <= 64_000,
+              !cleaned.isEmpty || !message.attachments.isEmpty else { return }
+        conversations[thread]?.outbox[index].text = cleaned
+        saveComposer(thread)
+    }
+
+    func removeQueued(_ id: UUID, thread: String) {
+        guard let index = conversations[thread]?.outbox.firstIndex(where: { $0.id == id }),
+              let message = conversations[thread]?.outbox[index], [.paused, .queued].contains(message.delivery) else { return }
+        conversations[thread]?.outbox.remove(at: index)
+        if saveComposer(thread) { dispatchNext(thread) }
+        else { conversations[thread]?.outbox.insert(message, at: index) }
+    }
+
+    func moveQueued(_ source: UUID, before target: UUID, thread: String) -> Bool {
+        guard source != target, var conversation = conversations[thread],
+              let from = conversation.outbox.firstIndex(where: { $0.id == source }),
+              let to = conversation.outbox.firstIndex(where: { $0.id == target }),
+              [.paused, .queued].contains(conversation.outbox[from].delivery),
+              [.paused, .queued].contains(conversation.outbox[to].delivery) else { return false }
+        let message = conversation.outbox.remove(at: from)
+        conversation.outbox.insert(message, at: to)
+        conversations[thread] = conversation
+        if saveComposer(thread) { dispatchNext(thread) }
+        return true
+    }
+
+    private func reconcileDelivery(_ thread: String) {
+        guard let conversation = conversations[thread], let message = conversation.outbox.first(where: { $0.delivery == .uncertain }),
+              conversation.items.contains(where: {
+                  $0.kind == "userMessage" && $0.clientMessageID?.lowercased() == message.id.uuidString.lowercased()
+              }) else { return }
+        conversations[thread]?.outbox.removeAll { $0.id == message.id }
+        uncertain.remove(thread)
+        saveComposer(thread)
+    }
+
+    func answer(_ question: ConversationQuestion, values: [String: String]) {
+        guard let rpc, online, let result = question.response(values), !responding.contains(question.id),
+              questions.contains(where: { $0.id == question.id }) else { return }
+        responding.insert(question.id)
+        Task {
+            do { try await rpc.reply(id: question.requestID, result: result) }
+            catch {
+                guard self.rpc === rpc else { return }
+                responding.remove(question.id)
+                conversations[question.threadID]?.issue = "回答未确认。\(error.localizedDescription)"
+            }
+        }
+    }
+
+    var inbox: [TaskInboxEntry] {
+        let ids = Set(activity.keys).union(records.keys).union(approvals.map(\.threadID)).union(questions.map(\.threadID))
+        return ids.compactMap { id -> TaskInboxEntry? in
+            let summary = knownThread(id)
+            let question = questions.first { $0.threadID == id }
+            let approval = approvals.first { $0.threadID == id }
+            let unread = records[id]?.unread
+            let phase: TaskInboxEntry.Kind
+            let detail: String?
+            if question != nil || conversations[id]?.waitingForInput == true ||
+                (online && activity[id] != nil && liveFlags[id]?.contains("waitingOnUserInput") == true) {
+                phase = .question
+                detail = question?.prompts.first(where: { !$0.secret })?.question
+            } else if approval != nil || conversations[id]?.waitingForApproval == true ||
+                (online && activity[id] != nil && liveFlags[id]?.contains("waitingOnApproval") == true) {
+                phase = .approval
+                detail = approval?.title
+            } else if let unread {
+                phase = unread.status == "failed" ? .failed : .completed
+                detail = nil
+            } else if activity[id] != nil {
+                phase = online ? .running : .offline
+                detail = nil
+            } else { return nil }
+            return TaskInboxEntry(id: id, title: summary?.title ?? String(id.prefix(12)), kind: phase,
+                                  detail: detail, date: unread?.date ?? summary?.updatedAt)
+        }.sorted {
+            if $0.kind != $1.kind { return $0.kind.rawValue < $1.kind.rawValue }
+            if $0.date != $1.date { return ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
+            return $0.id < $1.id
+        }
+    }
+
+    func setTaskNotifications(_ enabled: Bool) {
+        notificationEnabled = enabled
+        defaults.set(enabled, forKey: "MiniChat.taskNotifications")
+        if enabled {
+            Task {
+                if !(await notifications.enable()) {
+                    notificationEnabled = false
+                    defaults.set(false, forKey: "MiniChat.taskNotifications")
+                    issue = "请在 macOS 系统设置中允许 Mini Chat 发送通知。"
+                }
+            }
+        }
+    }
+
+    private func notifyTask(_ thread: String, reason: String, event: String? = nil) {
+        guard notificationEnabled, focusedID != thread || !notifications.windowIsActive else { return }
+        notifications.post(thread: thread, title: knownThread(thread)?.title ?? "Mini Chat",
+                           reason: reason, event: event)
+    }
+
+    private func recordActivity(_ thread: String, turn: String?, status: String, date: Date) {
+        let previous = records[thread]?.unread
+        if previous?.turn == turn, previous?.status == status { return }
+        updateRecord(thread) { $0.unread = WorkspaceActivity(date: date, status: status, turn: turn) }
+        notifyTask(thread, reason: status == "failed" ? "任务失败" : "任务完成", event: turn)
+    }
+
+    func markRead(_ thread: String) {
+        guard records[thread]?.unread != nil else { return }
+        updateRecord(thread) { $0.unread = nil }
+    }
+
+    private func openTaskConversation(_ summary: ThreadSummary) {
+        if online, layout.pane(for: summary.id) == nil, !layout.canOpenSplit, previousTaskLayout == nil {
+            previousTaskLayout = layout
+        }
+        open(summary)
+    }
+
+    func returnToTaskLayout() {
+        guard let saved = previousTaskLayout else { return }
+        previousTaskLayout = nil
+        updateLayout { $0.restorePanes(from: saved) }
+    }
+
+    func openTask(_ id: String) {
+        if let summary = knownThread(id) {
+            openTaskConversation(summary)
+            if records[id]?.unread != nil {
+                jump(to: nil, thread: id)
+            }
+        } else if let rpc, online {
+            Task {
+                guard let response = try? await rpc.requestSnapshot("thread/read", ["threadId": .string(id), "includeTurns": false]),
+                      self.rpc === rpc, let summary = ThreadSummary(response["thread"]) else { return }
+                openTaskConversation(summary)
+                jump(to: nil, thread: id)
+            }
+        }
+    }
+
+    func jump(to item: String?, thread: String) {
+        guard let rpc, online else { return }
+        Task {
+            if let item {
+                while self.rpc === rpc, focusedID == thread, busyThreads.contains(thread) {
+                    do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+                }
+                guard self.rpc === rpc, focusedID == thread else { return }
+                try? await loadUntilVisible(item, thread: thread, client: rpc)
+            }
+            guard self.rpc === rpc, focusedID == thread else { return }
+            messageJump = MessageJump(thread: thread, item: item)
+        }
+    }
+
+    var allArtifacts: [ThreadArtifact] {
+        let sorted = records.values.flatMap(\.artifacts)
+            .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
+        var seen: Set<[String]> = []
+        return sorted.filter { seen.insert([$0.thread, $0.turn ?? $0.item, $0.path]).inserted }
+    }
+
+    private func indexArtifacts(_ items: [TimelineItem], thread: String) {
+        guard let root = knownThread(thread)?.cwd, !root.isEmpty else { return }
+        var entries = records[thread]?.artifacts ?? []
+        var known = Set(entries.map(\.id))
+        let before = entries.count
+        for item in items where ["agentMessage", "fileChange", "imageGeneration"].contains(item.kind) {
+            var paths = item.fileOutputs
+            if item.kind == "agentMessage", item.text.contains("](") {
+                let source = item.text.utf8.count <= 16_384 ? item.text :
+                    String(decoding: item.text.utf8.suffix(16_384), as: UTF8.self)
+                if let text = try? AttributedString(markdown: source) {
+                    paths += text.runs.compactMap { run in
+                        (run.link ?? run.imageURL).flatMap(ProjectFileLink.init)?.path
+                    }
+                }
+            }
+            for image in item.images {
+                if case .remote(let path) = image.source { paths.append(path) }
+            }
+            for path in paths {
+                let isImage = item.kind == "imageGeneration"
+                let scoped = try? ProjectFileLink.scopedPath(path, in: root)
+                guard let target = scoped ?? (isImage && path.hasPrefix("/") ? path : nil) else { continue }
+                let entry = ThreadArtifact(thread: thread, item: item.id, turn: item.turnID, path: target,
+                                           date: item.timestamp?.date, archivedImage: isImage && scoped == nil)
+                if known.insert(entry.id).inserted { entries.append(entry) }
+            }
+        }
+        if entries.count != before { updateRecord(thread) { $0.artifacts = entries } }
+        for item in items where item.kind == "imageGeneration" {
+            for (index, image) in item.images.enumerated() {
+                if case .embedded = image.source { archiveEmbeddedImage(image, item: item, index: index, thread: thread, root: root) }
+            }
+        }
+    }
+
+    private func archiveEmbeddedImage(_ image: ConversationImage, item: TimelineItem, index: Int, thread: String, root: String) {
+        let hint = "\(item.id)-\(index)"
+        let prefix = "embedded:" + hint
+        guard records[thread]?.artifacts.contains(where: { $0.path.hasPrefix(prefix + ".") }) != true else { return }
+        let host = profile
+        let storeID = store?.root
+        Task {
+            guard let original = try? await image.loadOriginal(using: host, project: root),
+                  store?.root == storeID else { return }
+            let suffix = original.contentType.preferredFilenameExtension ?? "png"
+            let entry = ThreadArtifact(thread: thread, item: item.id, turn: item.turnID,
+                                       path: prefix + "." + suffix, date: item.timestamp?.date,
+                                       archivedImage: false)
+            updateRecord(thread) { record in
+                if !record.artifacts.contains(entry) { record.artifacts.append(entry) }
+            }
+            if let cache = artifactCache(entry) { try? writeArtifact(original.data, to: cache) }
+        }
+    }
+
+    private func captureArtifacts(_ thread: String, turn: String?) {
+        guard let turn, let rpc, let root = knownThread(thread)?.cwd else { return }
+        let family = allArtifacts.filter { $0.thread == thread && $0.turn == turn && !$0.path.hasPrefix("embedded:") }
+        guard !family.isEmpty else { return }
+        let key = thread + "#" + turn
+        artifactCaptures[key]?.cancel()
+        artifactCaptures[key] = Task {
+            defer { artifactCaptures[key] = nil }
+            var savedBytes = 0
+            for artifact in family.prefix(12) {
+                guard !Task.isCancelled, self.rpc === rpc, savedBytes < 32 * 1024 * 1024 else { return }
+                guard !hasCachedArtifact(artifact), !artifact.archivedImage,
+                      let data = try? await readProjectFile(root: root, path: artifact.path, client: rpc),
+                      let cache = artifactCache(artifact), !Task.isCancelled, self.rpc === rpc else { continue }
+                do { try writeArtifact(data, to: cache); savedBytes += data.count } catch { continue }
+            }
+        }
+    }
+
+    func artifactData(_ artifact: ThreadArtifact) async throws -> Data {
+        if let cached = artifactCache(artifact), let data = try? Data(contentsOf: cached, options: .mappedIfSafe) {
+            return data
+        }
+        if artifact.path.hasPrefix("embedded:") { throw ClientError.invalid("本地图片快照不可用，请在原始消息中打开。") }
+        guard let rpc, online, let root = knownThread(artifact.thread)?.cwd else {
+            throw ClientError.connection("请先连接 Mac mini。")
+        }
+        let data: Data
+        if artifact.archivedImage {
+            data = try await profile.fetchConversationImage(path: artifact.path, project: root)
+        } else {
+            data = try await readProjectFile(root: root, path: artifact.path, client: rpc, limit: 40 * 1024 * 1024)
+        }
+        guard self.rpc === rpc else { throw CancellationError() }
+        if !hasLaterArtifact(artifact), let url = artifactCache(artifact) { try? writeArtifact(data, to: url) }
+        return data
+    }
+
+    func dragArtifact(_ artifact: ThreadArtifact) async throws -> URL {
+        if let cached = artifactCache(artifact), FileManager.default.fileExists(atPath: cached.path) { return cached }
+        let data = try await artifactData(artifact)
+        if let cached = artifactCache(artifact), FileManager.default.fileExists(atPath: cached.path) { return cached }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent(artifact.name)
+        try writeArtifact(data, to: url)
+        return url
+    }
+
+    func hasLaterArtifact(_ artifact: ThreadArtifact) -> Bool {
+        guard let entries = records[artifact.thread]?.artifacts,
+              let index = entries.firstIndex(of: artifact) else { return false }
+        return entries.contains { other in
+            guard other.path == artifact.path, other.id != artifact.id,
+                  other.turn == nil || other.turn != artifact.turn else { return false }
+            if let date = artifact.date, let otherDate = other.date, date != otherDate { return otherDate > date }
+            return (entries.firstIndex(of: other) ?? 0) > index
+        }
+    }
+
+    func hasCachedArtifact(_ artifact: ThreadArtifact) -> Bool {
+        artifactCache(artifact).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+    }
+
+    private func artifactCache(_ artifact: ThreadArtifact) -> URL? {
+        guard let store, let index = records[artifact.thread]?.artifacts.firstIndex(of: artifact),
+              let thread = artifact.thread.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              !thread.isEmpty, !artifact.name.isEmpty, artifact.name != ".", artifact.name != ".." else { return nil }
+        return store.root.appendingPathComponent("Artifacts").appendingPathComponent(thread)
+            .appendingPathComponent(String(index)).appendingPathComponent(artifact.name)
+    }
+
+    private func writeArtifact(_ data: Data, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try data.write(to: url, options: .atomic)
+    }
+
+    private func discoverBackgroundTasks(_ client: RPCClient) async {
+        var ids = Set(activity.keys)
+        if let loaded = try? await client.request("thread/loaded/list", [:]) {
+            ids.formUnion((loaded["data"].array ?? []).compactMap(\.string))
+        }
+        ids.subtract(layout.openThreadIDs)
+        let pending = ids.sorted()
+        for offset in stride(from: 0, to: pending.count, by: 8) {
+            guard rpc === client, online, !Task.isCancelled else { return }
+            await withTaskGroup(of: Void.self) { group in
+                for id in pending[offset..<min(offset + 8, pending.count)] {
+                    group.addTask { await self.subscribeBackground(id, client: client) }
+                }
+            }
+        }
+    }
+
+    private func subscribeBackground(_ thread: String, client: RPCClient) async {
+        guard rpc === client, online, !resumed.contains(thread), !busyThreads.contains(thread),
+              backgroundSubscriptions.insert(thread).inserted else { return }
+        defer { if rpc === client { backgroundSubscriptions.remove(thread) } }
+        let revision = statusRevision[thread]
+        guard let state = try? await client.requestSnapshot("thread/read", ["threadId": .string(thread), "includeTurns": false]),
+              rpc === client, let summary = ThreadSummary(state["thread"]) else { return }
+        saveSummary(summary)
+        observeListStatus(summary, revisions: revision.map { [thread: $0] } ?? [:])
+        if activity[thread] != nil { try? await resume(thread, client: client) }
+    }
+
+    var searchableThreads: [ThreadSummary] {
+        var seen: Set<String> = []
+        return (threads + projectPages.values.flatMap(\.rows) + records.values.compactMap(\.summary))
+            .filter { seen.insert($0.id).inserted }
+    }
+
+    func searchConversations(_ query: String) async throws -> [ThreadSummary] {
+        guard let rpc, online else { return [] }
+        let result = try await rpc.request("thread/list", [
+            "limit": 40, "searchTerm": .string(query), "sortKey": "updated_at",
+            "modelProviders": [], "sourceKinds": ["cli", "vscode", "exec", "appServer", "unknown"]
+        ])
+        guard self.rpc === rpc else { return [] }
+        return (result["data"].array ?? []).compactMap(ThreadSummary.init)
+            .filter { $0.title.localizedCaseInsensitiveContains(query) }
     }
 }

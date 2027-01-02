@@ -15,6 +15,7 @@ private final class PreviewState: ObservableObject {
 @MainActor
 struct ProjectFilePreview: View {
     let file: ProjectFileLink
+    var notice: String? = nil
     let read: () async throws -> Data
     @StateObject private var state = PreviewState()
     @Environment(\.dismiss) private var dismiss
@@ -38,6 +39,10 @@ struct ProjectFilePreview: View {
             }
             .padding(12)
             Divider()
+            if let notice {
+                Text(notice).font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            }
             if let error = state.error {
                 Text(error).foregroundStyle(.orange).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)

@@ -1,4 +1,6 @@
 import AppKit
+import CoreTransferable
+import UniformTypeIdentifiers
 import MiniChatCore
 import SwiftUI
 
@@ -7,12 +9,15 @@ struct ConversationPane: View {
     @ObservedObject var state: WorkspaceModel
     let thread: String
     let compact: Bool
+    var overview = false
     @StateObject private var scroll = TimelineState()
 
     private var focused: Bool { state.focusedID == thread }
-    private var collapsed: Bool { state.layout.panes.count >= 3 && !focused }
+    private var collapsed: Bool { overview || state.layout.panes.count >= 3 && !focused }
     private var running: Bool { state.activity[thread] != nil }
     private var approvals: [Approval] { state.approvals.filter { $0.threadID == thread } }
+    private var questions: [ConversationQuestion] { state.questions.filter { $0.threadID == thread } }
+    private var awaitingAnswer: Bool { !questions.isEmpty || state.conversations[thread]?.waitingForInput == true }
 
     var body: some View {
         if let conversation = state.conversations[thread] {
@@ -41,7 +46,20 @@ struct ConversationPane: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                 }
-                timeline(conversation)
+                if overview {
+                    let detail = questions.first?.prompts.first(where: { !$0.secret })?.question
+                        ?? ConversationProgress.latest(in: conversation.items, activeTurn: state.activity[thread],
+                                                       liveItemID: conversation.latestProgressItemID)
+                        ?? conversation.thread.preview
+                    Button { state.focus(thread) } label: {
+                        Text(detail == conversation.thread.title ? "查看对话" : (detail ?? "查看对话")).font(.callout).lineLimit(3)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .padding(8).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    timeline(conversation)
+                }
                 if collapsed {
                     statusBar(conversation)
                 } else {
@@ -57,6 +75,9 @@ struct ConversationPane: View {
                 scroll.file = file
                 return .handled
             })
+            .sheet(item: $scroll.editingMessage) { message in
+                QueueMessageEditor(message: message) { state.editQueued(message.id, text: $0, thread: thread) }
+            }
             .sheet(item: $scroll.file) { file in
                 ProjectFilePreview(file: file) { try await state.conversationFile(file, thread: thread) }
             }
@@ -69,9 +90,17 @@ struct ConversationPane: View {
             WorkspaceBanner(message: "远端正在等待审批，当前连接还未收到审批请求。",
                             icon: "hand.raised", color: .orange)
         }
-        if !approvals.isEmpty {
+        if conversation.waitingForInput && questions.isEmpty {
+            WorkspaceBanner(message: "远端正在等待回答，当前连接还未收到问题。", icon: "questionmark.bubble", color: .orange)
+        }
+        if !approvals.isEmpty || !questions.isEmpty {
             ScrollView {
                 VStack(spacing: 8) {
+                    ForEach(questions) { question in
+                        QuestionCard(request: question, responding: state.responding.contains(question.id)) {
+                            state.answer(question, values: $0)
+                        }
+                    }
                     ForEach(approvals) { approval in
                         ApprovalCard(approval: approval, responding: state.responding.contains(approval.id)) {
                             state.focus(thread)
@@ -87,8 +116,23 @@ struct ConversationPane: View {
     }
 
     private func statusBar(_ conversation: ConversationState) -> some View {
-        let waiting = !approvals.isEmpty || conversation.waitingForApproval
+        let approval = approvals.first
+        let waiting = awaitingAnswer || approval != nil || conversation.waitingForApproval
         let hasDraft = !conversation.draft.isEmpty || !conversation.attachments.isEmpty
+        let issue = conversation.issue ?? conversation.attachmentIssue ?? state.restoreIssues[thread]
+        let progress = ConversationProgress.latest(in: conversation.items, activeTurn: state.activity[thread],
+                                                   liveItemID: conversation.latestProgressItemID)
+        let approvalDetail = approval.map { request in
+            [request.title, ConversationProgress.line(request.payload["command"].string ?? "")]
+                .compactMap { $0 }.joined(separator: " · ")
+        }
+        let questionDetail = questions.first?.prompts.first(where: { !$0.secret })?.question
+        let detail = awaitingAnswer ? (questionDetail ?? "等待回答")
+            : waiting ? (approvalDetail ?? "等待远端审批请求")
+            : (issue.flatMap(ConversationProgress.line) ?? progress ?? (running ? "等待任务进展" : nil))
+        let queue = conversation.outbox.first.map { "\(queueLabel($0.delivery)) · \(conversation.outbox.count)" }
+        let tooltip = [detail, queue, hasDraft ? "有草稿" : nil, waiting ? "查看待处理请求" : "展开输入框"]
+            .compactMap { $0 }.joined(separator: "\n")
         return VStack(spacing: 0) {
             Divider()
             HStack(spacing: 8) {
@@ -97,41 +141,68 @@ struct ConversationPane: View {
                     state.focus(thread)
                 } label: {
                     HStack(spacing: 8) {
-                        if waiting {
-                            Label("等待审批", systemImage: "hand.raised.fill").foregroundStyle(.orange)
-                        } else if state.uncertain.contains(thread) {
-                            Label("发送待核对", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
-                        } else if conversation.issue != nil || conversation.attachmentIssue != nil || state.restoreIssues[thread] != nil {
-                            Label("查看问题", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
-                        } else if !state.online {
-                            Label("等待连接", systemImage: "network.slash")
-                        } else if running {
-                            Label("运行中", systemImage: "circle.dotted").foregroundStyle(Color.accentColor)
-                        } else if state.busyThreads.contains(thread) {
-                            Label("同步中", systemImage: "arrow.triangle.2.circlepath")
-                        } else if conversation.outbox.isEmpty {
-                            Text("空闲")
+                        panelStatus(conversation, waiting: waiting, hasIssue: issue != nil)
+                            .fixedSize()
+                        Text(detail ?? "")
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .layoutPriority(-1)
+                        HStack(spacing: 6) {
+                            if let queue {
+                                Label(queue, systemImage: "clock").labelStyle(.iconOnly)
+                            }
+                            if hasDraft { Image(systemName: "doc.text").accessibilityLabel("有草稿") }
+                            if waiting { Text("查看").foregroundStyle(Color.accentColor) }
+                            else { Image(systemName: "square.and.pencil").accessibilityLabel("展开输入框") }
                         }
-                        if let first = conversation.outbox.first {
-                            Text("\(queueLabel(first.delivery)) · \(conversation.outbox.count)")
-                        }
-                        if hasDraft { Text("草稿") }
-                        Spacer(minLength: 0)
-                        if waiting { Text("查看").foregroundStyle(Color.accentColor) }
-                        else { Image(systemName: "square.and.pencil").accessibilityLabel("展开输入框") }
+                        .fixedSize()
                     }
                     .lineLimit(1)
                     .frame(minHeight: 25)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(waiting ? "查看审批请求" : "展开输入框")
+                .help(tooltip)
                 if running { stopButton }
             }
             .padding(.horizontal, 9)
             .controlSize(.small)
             .font(.caption)
             .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func panelStatus(_ conversation: ConversationState, waiting: Bool, hasIssue: Bool) -> some View {
+        if awaitingAnswer {
+            Label("等待回答", systemImage: "questionmark.bubble").foregroundStyle(.orange)
+        } else if waiting {
+            Label("等待审批", systemImage: "hand.raised.fill").foregroundStyle(.orange)
+        } else if state.uncertain.contains(thread) {
+            Label("发送待核对", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+        } else if hasIssue {
+            Label("查看问题", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+        } else if state.records[thread]?.unread != nil, !running {
+            Label("完成未读", systemImage: "checkmark.circle").foregroundStyle(Color.accentColor)
+        } else if !state.online {
+            Label("等待连接", systemImage: "network.slash")
+        } else if running {
+            Label("运行中", systemImage: "circle.dotted").foregroundStyle(Color.accentColor)
+        } else if state.busyThreads.contains(thread) {
+            Label("同步中", systemImage: "arrow.triangle.2.circlepath")
+        } else {
+            let completedAt = conversation.lastTurnEnd?.date
+            let lastActivity = conversation.thread.updatedAt
+                ?? conversation.items.reversed().lazy.compactMap { $0.timestamp?.date }.first
+            if let date = completedAt ?? lastActivity {
+                TimelineView(.periodic(from: date, by: 60)) { context in
+                    Text(ConversationProgress.idleLabel(at: context.date, completedAt: completedAt,
+                                                        lastActivity: lastActivity))
+                        .monospacedDigit()
+                }
+            } else {
+                Text("空闲")
+            }
         }
     }
 
@@ -155,14 +226,30 @@ struct ConversationPane: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                state.focus(thread)
+                state.toggleFocusMode()
+            })
+            .draggable(PaneDrag(thread: thread))
             .help(conversation.thread.cwd.isEmpty ? conversation.thread.title : conversation.thread.title + "\n" + conversation.thread.cwd)
-            if !collapsed && (!approvals.isEmpty || conversation.waitingForApproval) {
+            if !collapsed && awaitingAnswer {
+                Image(systemName: "questionmark.bubble").foregroundStyle(.orange).help("等待回答")
+            } else if !collapsed && (!approvals.isEmpty || conversation.waitingForApproval) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(.orange).help("等待审批")
             } else if !collapsed && running {
                 Image(systemName: state.online ? "circle.dotted" : "network.slash")
                     .foregroundStyle(.secondary).help(state.online ? "运行中" : "状态待确认")
             }
-            if compact, let pane = state.layout.pane(for: thread) {
+            if state.layout.panes.count > 1, !overview {
+                Button {
+                    state.focus(thread)
+                    state.toggleFocusMode()
+                } label: {
+                    Image(systemName: state.expandedPane ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                }
+                .buttonStyle(.borderless).help(state.expandedPane ? "恢复分屏" : "放大分屏")
+            }
+            if compact, !overview, let pane = state.layout.pane(for: thread) {
                 Button { state.closePane(pane.id) } label: { Image(systemName: "xmark") }
                     .buttonStyle(.borderless).help("关闭分屏")
             }
@@ -171,55 +258,159 @@ struct ConversationPane: View {
         .background(focused && compact ? Color.accentColor.opacity(0.12) : Color.clear)
     }
 
+    @ViewBuilder
     private func timeline(_ conversation: ConversationState) -> some View {
-        GeometryReader { viewport in
-          ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: compact ? 8 : 20) {
-                    if conversation.nextHistory != nil {
-                        Button("加载更早消息") { state.loadEarlier(thread) }
-                            .disabled(!state.online || state.busyThreads.contains(thread))
-                    }
-                    ForEach(conversation.items) { item in
-                        TimelineRow(item: item, images: ConversationImageContext(host: state.profile,
-                                    project: conversation.thread.cwd, messageID: item.id, online: state.online), compact: compact)
-                    }
-                    Color.clear.frame(height: 1).id("bottom")
-                        .background {
-                            GeometryReader { marker in
-                                Color.clear.preference(key: TimelineBottom.self,
-                                                       value: marker.frame(in: .named("timeline")).maxY)
+        if #available(macOS 15, *) {
+            timelineScrollView(conversation) {
+                Color.clear.frame(height: 1).id(TimelineEnd.marker)
+            }
+            .modifier(TimelineScrollPosition(
+                anchor: initialAnchor(conversation), jump: jump(in: conversation), hasMessages: !conversation.items.isEmpty,
+                onReading: { state.rememberReading($0, thread: thread) },
+                onBottom: { bottom in scroll.atBottom = bottom; markVisibleRead() }
+            ))
+            .onChange(of: focused) { _, _ in markVisibleRead() }
+            .onChange(of: state.records[thread]?.unread) { _, _ in markVisibleRead() }
+        } else {
+            GeometryReader { viewport in
+                ScrollViewReader { proxy in
+                    timelineScrollView(conversation) {
+                        Color.clear.frame(height: 1).id(TimelineEnd.marker)
+                            .background {
+                                GeometryReader { marker in
+                                    Color.clear.preference(key: TimelineBottom.self,
+                                                           value: marker.frame(in: .named("timeline")).maxY)
+                                }
                             }
-                        }
-                }
-                .padding(.horizontal, compact ? 9 : 24).padding(.vertical, compact ? 6 : 12)
-                .frame(maxWidth: 1000)
-                .frame(maxWidth: .infinity, alignment: .top)
-                .background(ConversationScrollBehavior(activate: collapsed ? { state.focus(thread) } : nil))
-            }
-            .coordinateSpace(name: "timeline")
-            .defaultScrollAnchor(.bottom)
-            .onChange(of: viewport.size.height) { old, new in
-                if new < old && scroll.atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onChange(of: conversation.items.last) { _, _ in
-                if scroll.atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
-            }
-            .onPreferenceChange(TimelineBottom.self) { position in
-                let atBottom = position <= viewport.size.height + 24
-                if scroll.atBottom != atBottom { scroll.atBottom = atBottom }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !scroll.atBottom && !conversation.items.isEmpty {
-                    Button { proxy.scrollTo("bottom", anchor: .bottom) } label: {
-                        Label("跳到最新", systemImage: "arrow.down")
                     }
-                    .padding(8)
+                    .coordinateSpace(name: "timeline")
+                    .defaultScrollAnchor(.bottom)
+                    .onChange(of: viewport.size.height) { old, new in
+                        if new < old && scroll.atBottom { proxy.scrollTo(TimelineEnd.marker, anchor: .bottom) }
+                    }
+                    .onChange(of: conversation.items.last) { _, _ in
+                        if scroll.atBottom { proxy.scrollTo(TimelineEnd.marker, anchor: .bottom) }
+                    }
+                    .onPreferenceChange(TimelineBottom.self) { position in
+                        let atBottom = position <= viewport.size.height + 24
+                        if scroll.atBottom != atBottom { scroll.atBottom = atBottom; markVisibleRead() }
+                    }
+                    .onPreferenceChange(TimelineVisibleItem.self) { value in
+                        if !scroll.atBottom, let item = value?.id { state.rememberReading(item, thread: thread) }
+                    }
+                    .onChange(of: initialAnchor(conversation), initial: true) { _, anchor in
+                        if !scroll.restored, let anchor {
+                            scroll.restored = true
+                            proxy.scrollTo(anchor, anchor: .top)
+                        }
+                    }
+                    .onChange(of: jump(in: conversation)) { _, jump in
+                        if let jump { proxy.scrollTo(jump.item ?? TimelineEnd.marker, anchor: jump.item == nil ? .bottom : .center) }
+                    }
+                    .onChange(of: focused) { _, _ in markVisibleRead() }
+                    .onChange(of: state.records[thread]?.unread) { _, _ in markVisibleRead() }
+                    .overlay(alignment: .bottomTrailing) {
+                        if !scroll.atBottom && !conversation.items.isEmpty {
+                            JumpToLatest { state.rememberReading(nil, thread: thread); proxy.scrollTo(TimelineEnd.marker, anchor: .bottom) }
+                        }
+                    }
                 }
             }
-          }
         }
-        .frame(maxHeight: .infinity)
+    }
+
+    private func timelineScrollView<End: View>(_ conversation: ConversationState, @ViewBuilder end: () -> End) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: compact ? 8 : 20) {
+                if conversation.nextHistory != nil {
+                    Button("加载更早消息") { state.loadEarlier(thread) }
+                        .disabled(!state.online || state.busyThreads.contains(thread))
+                }
+                ForEach(ConversationTimelineEntry.grouping(conversation.items)) { entry in
+                    timelineEntry(entry, project: conversation.thread.cwd)
+                        .id(entry.id)
+                        .modifier(LegacyReadingMarker(id: entry.id))
+                }
+                end()
+            }
+            .scrollTargetLayout()
+            .padding(.horizontal, compact ? 9 : 24).padding(.vertical, compact ? 6 : 12)
+            .frame(maxWidth: 1000)
+            .frame(maxWidth: .infinity, alignment: .top)
+            .background(ConversationScrollBehavior(activate: collapsed ? { state.focus(thread) } : nil))
+        }
+    }
+
+    private func markVisibleRead() {
+        if focused, scroll.atBottom, !overview, NSApp.isActive { state.markRead(thread) }
+    }
+
+    private func initialAnchor(_ conversation: ConversationState) -> String? {
+        guard !state.busyThreads.contains(thread), let item = state.readingAnchor(thread) else { return nil }
+        return rowID(item, in: conversation)
+    }
+
+    private func jump(in conversation: ConversationState) -> WorkspaceModel.MessageJump? {
+        guard var request = state.messageJump, request.thread == thread else { return nil }
+        request.item = request.item.flatMap { rowID($0, in: conversation) }
+        return request
+    }
+
+    private func rowID(_ item: String, in conversation: ConversationState) -> String? {
+        guard let target = conversation.items.first(where: { $0.id == item }) else { return nil }
+        if !["agentMessage", "userMessage", "imageGeneration"].contains(target.kind) {
+            for entry in ConversationTimelineEntry.grouping(conversation.items) {
+                if case .activity(let group) = entry, group.items.contains(where: { $0.id == item }) { return entry.id }
+            }
+        }
+        return item
+    }
+
+    @ViewBuilder
+    private func timelineEntry(_ entry: ConversationTimelineEntry, project: String) -> some View {
+        switch entry {
+        case .item(let item): timelineRow(item, project: project, compact: compact)
+        case .activity(let activity): activityRow(activity, project: project)
+        }
+    }
+
+    private func timelineRow(_ item: TimelineItem, project: String, compact: Bool) -> some View {
+        TimelineRow(item: item, images: ConversationImageContext(host: state.profile, project: project,
+                    messageID: item.id, online: state.online), compact: compact,
+                    live: item.streaming == true)
+    }
+
+    private func activityRow(_ activity: TimelineActivity, project: String) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(activity.items) { item in
+                    timelineRow(item, project: project, compact: true)
+                }
+            }
+            .padding(.top, 4)
+        } label: {
+            HStack(spacing: 8) {
+                Text(activity.title).font(.callout)
+                Spacer(minLength: 0)
+                if activity.running > 0 {
+                    Text("\(activity.running) 项进行中").foregroundStyle(Color.accentColor)
+                }
+                if activity.failed > 0 {
+                    Text("\(activity.failed) 项失败").foregroundStyle(.orange)
+                }
+                if activity.stopped > 0 {
+                    Text("\(activity.stopped) 项已停止").foregroundStyle(.secondary)
+                }
+                if activity.completed {
+                    Text("完成").foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
     }
 
     private func composer(_ conversation: ConversationState) -> some View {
@@ -346,6 +537,17 @@ struct ConversationPane: View {
         .controlSize(.small)
         .padding(6)
         .background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 6))
+        .contextMenu {
+            if message.delivery == .queued || message.delivery == .paused {
+                Button("编辑排队消息…") { scroll.editingMessage = message }
+                Button("移除排队消息", role: .destructive) { state.removeQueued(message.id, thread: thread) }
+            }
+        }
+        .draggable(QueueDrag(id: message.id, thread: thread))
+        .dropDestination(for: QueueDrag.self) { messages, _ in
+            guard let item = messages.first, item.thread == thread else { return false }
+            return state.moveQueued(item.id, before: message.id, thread: thread)
+        }
     }
 
     private func queueLabel(_ delivery: PendingMessage.Delivery) -> String {
@@ -449,7 +651,7 @@ struct ConversationPane: View {
             ForEach(AccessMode.allCases) { access in
                 option(access.title, checked: conversation.access == access) {
                     state.focus(thread)
-                    state.binding(thread, \.access, default: .readOnly).wrappedValue = access
+                    state.chooseAccess(access, for: thread)
                 }
             }
         } label: {
@@ -517,10 +719,152 @@ struct ConversationScrollBehavior: NSViewRepresentable {
     }
 }
 
+private enum TimelineEnd { static let marker = "mini-chat-timeline-end" }
+
+@available(macOS 15, *)
+private struct TimelineScrollPosition: ViewModifier {
+    let anchor: String?
+    let jump: WorkspaceModel.MessageJump?
+    let hasMessages: Bool
+    let onReading: (String?) -> Void
+    let onBottom: (Bool) -> Void
+    @StateObject private var scroll = Position()
+
+    private final class Position: ObservableObject {
+        // Keep the same target while the queue, messages, and viewport change size.
+        @Published var value = ScrollPosition(id: TimelineEnd.marker, anchor: .bottom)
+        @Published var atBottom = true
+        var restored = false
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.bottom, for: .alignment)
+            // A jump to the edge uses size anchoring until the reader scrolls again.
+            .defaultScrollAnchor(scroll.value.edge == .bottom ? .bottom : nil, for: .sizeChanges)
+            .scrollPosition($scroll.value)
+            .onChange(of: anchor, initial: true) { _, anchor in
+                guard !scroll.restored, !scroll.value.isPositionedByUser, let anchor else { return }
+                scroll.restored = true
+                scroll.value.scrollTo(id: anchor, anchor: .top)
+            }
+            .onChange(of: jump) { _, request in
+                guard let request else { return }
+                if let item = request.item { scroll.value.scrollTo(id: item, anchor: .center) }
+                else { scroll.value.scrollTo(edge: .bottom); onReading(nil) }
+            }
+            .onChange(of: scroll.value.viewID(type: String.self)) { _, item in
+                if scroll.value.isPositionedByUser, !scroll.atBottom, let item, item != TimelineEnd.marker {
+                    onReading(item)
+                }
+            }
+            .onScrollGeometryChange(for: Bool.self, of: Self.isNearBottom) { _, nearBottom in
+                scroll.atBottom = nearBottom
+                onBottom(nearBottom)
+            }
+            .onScrollPhaseChange { _, phase, context in
+                if phase == .idle, scroll.value.isPositionedByUser, Self.isNearBottom(context.geometry) {
+                    scroll.value.scrollTo(edge: .bottom)
+                    onReading(nil)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !scroll.atBottom && hasMessages {
+                    JumpToLatest { scroll.value.scrollTo(edge: .bottom); onReading(nil) }
+                }
+            }
+    }
+
+    private static func isNearBottom(_ geometry: ScrollGeometry) -> Bool {
+        geometry.visibleRect.maxY >= geometry.contentSize.height - 24
+    }
+}
+
+private struct LegacyReadingMarker: ViewModifier {
+    let id: String
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(macOS 15, *) { content }
+        else {
+            content.background {
+                GeometryReader { marker in
+                    let frame = marker.frame(in: .named("timeline"))
+                    Color.clear.preference(key: TimelineVisibleItem.self,
+                                           value: frame.maxY > 0 ? .init(id: id, bottom: frame.maxY) : nil)
+                }
+            }
+        }
+    }
+}
+
+private struct TimelineVisibleItem: PreferenceKey {
+    struct Marker: Equatable { let id: String; let bottom: CGFloat }
+    static let defaultValue: Marker? = nil
+    static func reduce(value: inout Marker?, nextValue: () -> Marker?) {
+        if let next = nextValue(), next.bottom < (value?.bottom ?? .infinity) { value = next }
+    }
+}
+
+private struct QueueDrag: Codable, Transferable {
+    let id: UUID
+    let thread: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "local.minichat.queued-message"))
+    }
+}
+
+private struct QueueMessageEditor: View {
+    let message: PendingMessage
+    let save: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var edit: QueueEdit
+    private final class QueueEdit: ObservableObject {
+        @Published var draft: String
+        init(_ draft: String) { self.draft = draft }
+    }
+
+    init(message: PendingMessage, save: @escaping (String) -> Void) {
+        self.message = message
+        self.save = save
+        _edit = StateObject(wrappedValue: QueueEdit(message.text))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("编辑排队消息").font(.headline)
+            TextEditor(text: $edit.draft).font(.body).frame(minHeight: 125)
+            if !message.attachments.isEmpty {
+                Text(message.attachments.map(\.name).joined(separator: "、")).font(.caption).lineLimit(2)
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("保存") { save(edit.draft); dismiss() }.keyboardShortcut(.defaultAction)
+                    .disabled(edit.draft.utf8.count > 64_000 ||
+                              (edit.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && message.attachments.isEmpty))
+            }
+        }
+        .padding(16).frame(width: 475)
+    }
+}
+
 private struct TimelineBottom: PreferenceKey {
     static let defaultValue = CGFloat.infinity
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
         value = min(value, nextValue())
+    }
+}
+
+private struct JumpToLatest: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("跳到最新", systemImage: "arrow.down")
+        }
+        .padding(8)
     }
 }
 
@@ -529,6 +873,8 @@ private final class TimelineState: ObservableObject {
     @Published var atBottom = true
     @Published var focusInput = false
     @Published var file: ProjectFileLink?
+    @Published var editingMessage: PendingMessage?
+    var restored = false
 }
 
 extension JSON {

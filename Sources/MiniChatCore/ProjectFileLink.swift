@@ -7,6 +7,11 @@ public struct ProjectFileLink: Identifiable, Equatable, Sendable {
     public var id: String { "\(path)#\(line ?? 0)" }
     public var name: String { path.split(separator: "/").last.map(String.init) ?? path }
 
+    package init(path: String) {
+        self.path = path
+        self.line = nil
+    }
+
     public init?(_ url: URL) {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.user == nil, components.password == nil, components.port == nil else { return nil }

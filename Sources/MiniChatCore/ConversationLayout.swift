@@ -89,6 +89,23 @@ public struct ConversationLayout: Equatable {
         }
     }
 
+    public mutating func place(_ thread: String, in paneID: Pane.ID) {
+        guard let destination = panes.firstIndex(where: { $0.id == paneID }) else { return }
+        if let source = panes.firstIndex(where: { $0.threadID == thread }), source != destination {
+            panes.swapAt(source, destination)
+            focus(panes[destination].id)
+        } else {
+            panes[destination].threadID = thread
+            focus(paneID)
+        }
+    }
+
+    package mutating func restorePanes(from original: Self) {
+        let next = nextID
+        self = original
+        nextID = max(next, original.nextID)
+    }
+
     public mutating func close(_ id: Pane.ID) {
         guard let index = panes.firstIndex(where: { $0.id == id }) else { return }
         panes.remove(at: index)

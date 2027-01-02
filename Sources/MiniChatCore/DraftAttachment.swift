@@ -19,7 +19,7 @@ public final class DraftAttachment: Identifiable, Sendable {
     public static let messageLimit = 100 * 1024 * 1024
     public static let countLimit = 10
 
-    public let id = UUID()
+    public let id: UUID
     public let name: String
     public let byteCount: Int
     public let thumbnail: Data?
@@ -28,6 +28,7 @@ public final class DraftAttachment: Identifiable, Sendable {
     private let storage: URL
 
     public init(_ source: AttachmentSource) throws {
+        self.id = UUID()
         let storage = try makeAttachmentScratch()
         do {
             var name = Self.safeName(source.name)
@@ -91,6 +92,43 @@ public final class DraftAttachment: Identifiable, Sendable {
             try? FileManager.default.removeItem(at: storage)
             throw error
         }
+    }
+
+    package init(restoring folder: URL, id: UUID, name: String, isImage: Bool) throws {
+        guard Self.safeName(name) == name else { throw ClientError.invalid("附件名称无效。") }
+        let url = folder.appendingPathComponent(name)
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true,
+              let size = values.fileSize, size <= Self.fileLimit else {
+            throw ClientError.invalid("无法恢复附件。")
+        }
+        let scratch = try makeAttachmentScratch()
+        let file = scratch.appendingPathComponent(name)
+        do { try Self.snapshot(url, to: file) }
+        catch {
+            try? FileManager.default.removeItem(at: scratch)
+            throw error
+        }
+        self.id = id
+        self.name = name
+        self.isImage = isImage
+        self.byteCount = size
+        self.file = file
+        self.storage = scratch
+        self.thumbnail = isImage ? CGImageSourceCreateWithURL(file as CFURL, nil)
+            .flatMap { Self.renderPNG($0, maximum: 320) } : nil
+    }
+
+    package func persist(in folder: URL) throws {
+        let destination = folder.appendingPathComponent(name)
+        let manager = FileManager.default
+        if manager.fileExists(atPath: destination.path) { return }
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true,
+                                    attributes: [.posixPermissions: 0o700])
+        let staged = folder.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: staged) }
+        try Self.snapshot(file, to: staged)
+        try manager.moveItem(at: staged, to: destination)
     }
 
     deinit { try? FileManager.default.removeItem(at: storage) }

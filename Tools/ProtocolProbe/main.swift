@@ -19,6 +19,9 @@ struct ProtocolProbe {
         }
         if arguments == ["--check-client"] {
             try checkClientPresentation()
+            try checkConversationProgress()
+            try checkTimelineActivityGrouping()
+            try checkHostMetrics()
             return
         }
         if arguments == ["--check-layout"] {
@@ -161,6 +164,8 @@ struct ProtocolProbe {
                 guard check["isDirectory"].bool == true else { throw ClientError.invalid("Project folder was not created") }
                 print("Remote project folder creation passed")
                 try await checkStandaloneConversations(later, fixture: fixture)
+                try await checkParallelStreaming(later, fixture: fixture)
+                try await checkStructuredAnswer(later, fixture: fixture)
                 await later.close()
                 return
             default: break
@@ -174,6 +179,83 @@ struct ProtocolProbe {
         let rpc = RPCClient(transport: transport)
         try await rpc.initialize()
         return rpc
+    }
+
+    private static func checkStructuredAnswer(_ client: RPCClient, fixture: URL) async throws {
+        let thread = try await startTurn(client, cwd: fixture.path, prompt: "Fixture structured question")
+        var answered: String?
+        var resolved = false
+        var finalText = ""
+        for await event in client.events {
+            switch event {
+            case .request(let id, let method, let params):
+                guard let question = ConversationQuestion(id: id, method: method, payload: params),
+                      question.threadID == thread, question.prompts.first?.options.count == 2,
+                      let response = question.response(["choice": "Confirmed"]) else {
+                    throw ClientError.invalid("The structured question could not be validated (\(method)): \(params.display)")
+                }
+                answered = question.id
+                try await client.reply(id: id, result: response)
+            case .notification("serverRequest/resolved", let params) where params["requestId"].display == answered:
+                resolved = true
+            case .notification("item/agentMessage/delta", let params) where params["threadId"].string == thread:
+                finalText += params["delta"].string ?? ""
+            case .notification("turn/completed", let params) where params["threadId"].string == thread:
+                guard answered != nil, resolved, params["turn"]["status"] == "completed",
+                      finalText == "Structured answer received" else {
+                    throw ClientError.invalid("The structured answer did not resume and complete the turn")
+                }
+                print("Structured question, answer validation, server acknowledgement, and resumed turn passed")
+                return
+            case .disconnected(let reason):
+                throw ClientError.connection(reason)
+            default: break
+            }
+        }
+        throw ClientError.invalid("Structured answer stream closed before completion")
+    }
+
+    private static func checkParallelStreaming(_ client: RPCClient, fixture: URL) async throws {
+        let streaming = try await startTurn(client, cwd: fixture.path, prompt: "Fixture streaming burst")
+        let marker = fixture.appendingPathComponent("burst-written").path
+        for _ in 0..<160 {
+            if FileManager.default.fileExists(atPath: marker) { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard FileManager.default.fileExists(atPath: marker) else {
+            throw ClientError.invalid("Fixture did not send the streaming burst")
+        }
+        let parallel = try await startTurn(client, cwd: fixture.path, prompt: "Fixture reply during burst")
+        var output = [streaming: "", parallel: ""]
+        var parallelFinished = false
+        for await event in client.events {
+            switch event {
+            case .notification("item/agentMessage/delta", let data):
+                guard let id = data["threadId"].string, let delta = data["delta"].string else { continue }
+                output[id]? += delta
+            case .notification("turn/completed", let data):
+                let id = data["threadId"].string
+                if id == parallel {
+                    guard data["turn"]["status"] == "completed",
+                          output[parallel] == "Reply while the other turn is streaming" else {
+                        throw ClientError.invalid("The parallel reply was incomplete")
+                    }
+                    parallelFinished = true
+                    try Data().write(to: fixture.appendingPathComponent("release-burst"), options: .atomic)
+                } else if id == streaming {
+                    guard parallelFinished, data["turn"]["status"] == "completed",
+                          output[streaming] == String(repeating: "a", count: 5000) else {
+                        throw ClientError.invalid("Streaming text was lost or the parallel turn was blocked")
+                    }
+                    print("Parallel turn completed during a 5,000-delta stream without dropping output")
+                    return
+                }
+            case .disconnected(let reason):
+                throw ClientError.connection(reason)
+            default: break
+            }
+        }
+        throw ClientError.invalid("The concurrent stream ended before both turns completed")
     }
 
     private static func checkStandaloneConversations(_ client: RPCClient, fixture: URL) async throws {
@@ -644,6 +726,96 @@ struct ProtocolProbe {
         print("Markdown, image references, message timestamps, quota, and title priority passed")
     }
 
+    private static func checkConversationProgress() throws {
+        let read: JSON = ["id": "read", "type": "commandExecution", "command": "cat README.md",
+                          "commandActions": [["type": "read", "name": "README.md"]],
+                          "aggregatedOutput": "\u{1B}[32m已读取文档\u{1B}[0m\n"]
+        let reply: JSON = ["id": "reply", "type": "agentMessage", "text": "## 结果\n\n**已通过 18 项测试**\n细节"]
+        let items = [
+            TimelineItem.notification(["turnId": "current", "item": read], completed: false),
+            TimelineItem.history(reply, turn: ["id": "current"]),
+            TimelineItem(id: "next-user", kind: "userMessage", title: "你", text: "下一条消息")
+        ].compactMap { $0 }
+        guard ConversationProgress.latest(in: items, activeTurn: "current", liveItemID: "read")
+                == "读取 README.md · 已读取文档",
+              ConversationProgress.latest(in: items, activeTurn: "next", liveItemID: "read") == nil,
+              ConversationProgress.latest(in: items, activeTurn: nil, liveItemID: "read") == "已通过 18 项测试" else {
+            throw ClientError.invalid("Collapsed panel progress used the wrong turn, item, or text")
+        }
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let completed = now.addingTimeInterval(-12 * 60)
+        let lastActivity = now.addingTimeInterval(-2 * 60 * 60)
+        guard ConversationProgress.idleLabel(at: now, completedAt: completed, lastActivity: lastActivity) == "空闲 12 分钟",
+              ConversationProgress.idleLabel(at: now.addingTimeInterval(60), completedAt: completed, lastActivity: nil)
+                == "空闲 13 分钟",
+              ConversationProgress.idleLabel(at: now, completedAt: nil, lastActivity: lastActivity) == "上次活动 2 小时前",
+              ConversationProgress.idleLabel(at: now, completedAt: nil, lastActivity: nil) == "空闲" else {
+            throw ClientError.invalid("Collapsed panel idle time or last-activity fallback was incorrect")
+        }
+        print("Collapsed panel live progress, idle timing, and last-activity fallback passed")
+    }
+
+    private static func checkTimelineActivityGrouping() throws {
+        let searches = (1...11).compactMap { number in
+            TimelineItem.notification([
+                "turnId": "first", "item": [
+                    "id": .string("search-\(number)"), "type": "dynamicToolCall", "namespace": "search_service",
+                    "tool": "web_run", "status": "completed", "arguments": ["query": "fixture query"],
+                    "contentItems": [["type": "inputText", "text": "fixture result"]]
+                ]
+            ], completed: true)
+        }
+        let reply = TimelineItem(id: "reply", kind: "agentMessage", title: "Codex", text: "Fixture reply")
+        let command = TimelineItem.history(["id": "command", "type": "commandExecution",
+                                           "command": "pwd", "status": "inProgress"], turn: ["id": "second"])!
+        let failing = TimelineItem.history(["id": "failure", "type": "mcpToolCall", "tool": "fixture",
+                                           "status": "failed", "error": ["message": "Fixture error"]],
+                                          turn: ["id": "second"])!
+        let next = TimelineItem.history(["id": "next", "type": "webSearch", "query": "another query"],
+                                       turn: ["id": "third", "status": "completed"])!
+        let entries = ConversationTimelineEntry.grouping(searches + [reply, command, failing, next])
+        guard entries.map(\.id) == ["search-1", "reply", "command", "next"],
+              case .activity(let searchGroup) = entries[0], searchGroup.title == "搜索 11 次",
+              searchGroup.completed, Array(searchGroup.items) == searches,
+              searchGroup.items.first?.text.contains("fixture query") == true,
+              searchGroup.items.first?.text.contains("fixture result") == true,
+              case .item(let message) = entries[1], message == reply,
+              case .activity(let mixedGroup) = entries[2], mixedGroup.title == "执行记录 2 项",
+              mixedGroup.running == 1, mixedGroup.failed == 1, !mixedGroup.completed,
+              mixedGroup.items.last?.text.contains("Fixture error") == true,
+              case .item(let separateSearch) = entries[3], separateSearch.status == "completed",
+              ConversationTimelineEntry.grouping(Array(searches.dropLast())).first?.id == searchGroup.id else {
+            throw ClientError.invalid("Timeline grouped across a reply or turn, lost records, or summarized statuses incorrectly")
+        }
+        print("Timeline search groups, turn boundaries, stable identity, tool details, and failure counts passed")
+    }
+
+    private static func checkHostMetrics() throws {
+        let timestamp = Date(timeIntervalSince1970: 1_800_000_000)
+        let sample = HostMetrics(output: """
+            cpu_load=12 1.75 1.38 1.27
+            logical_cpus=12
+            memory_pressure=2
+            disk_available_kib=2048
+            """, sampledAt: timestamp)
+        guard sample?.cpuPercent == 88, sample?.load?.oneMinute == 1.75,
+              sample?.load?.fiveMinutes == 1.38, sample?.load?.fifteenMinutes == 1.27,
+              sample?.logicalCPUs == 12, sample?.memoryPressure == .warning,
+              sample?.availableDiskBytes == 2_097_152, sample?.sampledAt == timestamp,
+              sample?.hasHighLoad == true else {
+            throw ClientError.invalid("Host sample lost CPU, load, memory, disk, or timestamp")
+        }
+        let partial = HostMetrics(output: "cpu_load=101 inf 1 2\nmemory_pressure=4\ndisk_available_kib=999999999999999999")
+        guard partial?.memoryPressure == .critical, partial?.cpuPercent == nil, partial?.load == nil,
+              partial?.availableDiskBytes == nil, HostMetrics(output: "logical_cpus=0\nmemory_pressure=9") == nil,
+              HostMetrics(output: "cpu_load=95 16 14 2\nlogical_cpus=12")?.hasHighLoad == true,
+              HostMetrics(output: "cpu_load=95 16 7 2\nlogical_cpus=12")?.hasHighLoad == false else {
+            throw ClientError.invalid("Malformed or partial samples or sustained host load were treated incorrectly")
+        }
+        print("Remote host metric parsing, partial availability, and load thresholds passed")
+    }
+
     private static func checkPolicy() throws {
         let requested: JSON = ["network": ["enabled": true]]
         let permission = Approval(id: "r", method: "item/permissions/requestApproval",
@@ -744,6 +916,18 @@ struct ProtocolProbe {
         guard blank.panes.isEmpty, blank.focusedPaneID == nil else {
             throw ClientError.invalid("Explicitly closed panes reopened from an empty snapshot")
         }
-        print("Saved pane order, populated and empty focus, divider sizes, and empty layout passed")
+        var dragged = focused
+        let target = dragged.panes[0].id
+        dragged.place("third", in: target)
+        guard dragged.openThreadIDs == ["third", "another-existing", "fourth", "older-thread"],
+              dragged.focusedThreadID == "third" else {
+            throw ClientError.invalid("Dropping an open conversation did not swap panes and retain focus")
+        }
+        dragged.place("outside", in: dragged.panes[2].id)
+        guard dragged.openThreadIDs == ["third", "another-existing", "outside", "older-thread"],
+              dragged.focusedThreadID == "outside" else {
+            throw ClientError.invalid("Dropping a conversation did not replace the target pane")
+        }
+        print("Saved pane order, drag placement, populated and empty focus, divider sizes, and empty layout passed")
     }
 }

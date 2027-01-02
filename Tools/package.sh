@@ -41,6 +41,17 @@ install -m 644 Package.resolved "$release/Source/Package.resolved"
 install -m 644 README.md "$release/README.md"
 install -m 644 README.md "$release/Source/README.md"
 
+for component in App MiniChatPhone.xcodeproj Sources Tests ThirdParty; do
+    if [[ -d "iOS/$component" ]]; then
+        mkdir -p "$release/Source/iOS/$component"
+        rsync -r --exclude='.DS_Store' --exclude='xcuserdata' --exclude='*.xcuserstate' \
+            "iOS/$component/" "$release/Source/iOS/$component/"
+    fi
+done
+for file in Package.swift Package.resolved Phone.xcconfig README.md; do
+    if [[ -f "iOS/$file" ]]; then install -m 644 "iOS/$file" "$release/Source/iOS/$file"; fi
+done
+
 xattr -rc "$app"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"

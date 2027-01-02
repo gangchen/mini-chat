@@ -1,0 +1,157 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A5183FF00000000000000001 /* MiniChatPhoneApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5183FF00000000000000011 /* MiniChatPhoneApp.swift */; };
+		A5183FF00000000000000002 /* PhoneConversationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5183FF00000000000000012 /* PhoneConversationView.swift */; };
+		A5183FF00000000000000003 /* PhoneMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5183FF00000000000000013 /* PhoneMessage.swift */; };
+		A5183FF00000000000000004 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A5183FF00000000000000014 /* Assets.xcassets */; };
+		A5183FF00000000000000005 /* MiniChatMobile in Frameworks */ = {isa = PBXBuildFile; productRef = A5183FF00000000000000061 /* MiniChatMobile */; };
+		A5183FF00000000000000006 /* MiniChatCore in Frameworks */ = {isa = PBXBuildFile; productRef = A5183FF00000000000000062 /* MiniChatCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A5183FF00000000000000011 /* MiniChatPhoneApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniChatPhoneApp.swift; sourceTree = "<group>"; };
+		A5183FF00000000000000012 /* PhoneConversationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneConversationView.swift; sourceTree = "<group>"; };
+		A5183FF00000000000000013 /* PhoneMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneMessage.swift; sourceTree = "<group>"; };
+		A5183FF00000000000000014 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		A5183FF00000000000000015 /* Mini Chat.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Mini Chat.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		A5183FF00000000000000016 /* Phone.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Phone.xcconfig; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A5183FF00000000000000021 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A5183FF00000000000000005, A5183FF00000000000000006);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A5183FF00000000000000031 = {
+			isa = PBXGroup;
+			children = (A5183FF00000000000000032, A5183FF00000000000000016, A5183FF00000000000000033);
+			sourceTree = "<group>";
+		};
+		A5183FF00000000000000032 /* App */ = {
+			isa = PBXGroup;
+			children = (A5183FF00000000000000011, A5183FF00000000000000012, A5183FF00000000000000013, A5183FF00000000000000014);
+			path = App;
+			sourceTree = "<group>";
+		};
+		A5183FF00000000000000033 /* Products */ = {
+			isa = PBXGroup;
+			children = (A5183FF00000000000000015);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A5183FF00000000000000041 /* MiniChatPhone */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A5183FF00000000000000081;
+			buildPhases = (A5183FF00000000000000023, A5183FF00000000000000021, A5183FF00000000000000022);
+			buildRules = ();
+			dependencies = ();
+			name = MiniChatPhone;
+			packageProductDependencies = (A5183FF00000000000000061, A5183FF00000000000000062);
+			productName = "Mini Chat";
+			productReference = A5183FF00000000000000015;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A5183FF00000000000000042 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				TargetAttributes = { A5183FF00000000000000041 = { ProvisioningStyle = Automatic; }; };
+			};
+			buildConfigurationList = A5183FF00000000000000082;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = ("zh-Hans", Base);
+			mainGroup = A5183FF00000000000000031;
+			packageReferences = (A5183FF00000000000000051, A5183FF00000000000000052);
+			productRefGroup = A5183FF00000000000000033;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (A5183FF00000000000000041);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A5183FF00000000000000022 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A5183FF00000000000000004);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A5183FF00000000000000023 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A5183FF00000000000000001, A5183FF00000000000000002, A5183FF00000000000000003);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A5183FF00000000000000051 /* iOS */ = {isa = XCLocalSwiftPackageReference; relativePath = "."; };
+		A5183FF00000000000000052 /* MiniChat */ = {isa = XCLocalSwiftPackageReference; relativePath = ".."; };
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A5183FF00000000000000061 /* MiniChatMobile */ = {isa = XCSwiftPackageProductDependency; package = A5183FF00000000000000051; productName = MiniChatMobile; };
+		A5183FF00000000000000062 /* MiniChatCore */ = {isa = XCSwiftPackageProductDependency; package = A5183FF00000000000000052; productName = MiniChatCore; };
+/* End XCSwiftPackageProductDependency section */
+
+/* Begin XCBuildConfiguration section */
+		A5183FF00000000000000071 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		A5183FF00000000000000072 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		A5183FF00000000000000073 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A5183FF00000000000000016;
+			buildSettings = {};
+			name = Debug;
+		};
+		A5183FF00000000000000074 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = A5183FF00000000000000016;
+			buildSettings = {};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A5183FF00000000000000081 = {isa = XCConfigurationList; buildConfigurations = (A5183FF00000000000000073, A5183FF00000000000000074); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A5183FF00000000000000082 = {isa = XCConfigurationList; buildConfigurations = (A5183FF00000000000000071, A5183FF00000000000000072); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+/* End XCConfigurationList section */
+
+	};
+	rootObject = A5183FF00000000000000042 /* Project object */;
+}

@@ -14,9 +14,23 @@ public actor RPCClient {
     private var nextID = 0
     private var stopped = false
     private var pending: [Int: Pending] = [:]
+    private var output: Output?
+    private var outputTimer: Task<Void, Never>?
     private struct Pending {
         let reply: CheckedContinuation<JSON, Error>
         let timeout: Task<Void, Never>
+    }
+
+    private struct Output {
+        let method: String
+        let fields: [String: JSON]
+        var text: String
+
+        var event: RPCEvent {
+            var params = fields
+            params["delta"] = .string(text)
+            return .notification(method, .object(params))
+        }
     }
 
     public init(transport: SocketTransport) {
@@ -31,7 +45,7 @@ public actor RPCClient {
     public func initialize() async throws {
         reader = Task { [weak self, transport] in
             do {
-                for try await bytes in transport.messages {
+                try await transport.readMessages { [weak self] bytes in
                     try await self?.receive(bytes)
                 }
                 await self?.stop("Codex 连接已关闭。")
@@ -40,7 +54,7 @@ public actor RPCClient {
             }
         }
         _ = try await request("initialize", ["clientInfo": [
-            "name": "mini_chat", "title": "Mini Chat", "version": "0.3"
+            "name": "mini_chat", "title": "Mini Chat", "version": "0.4"
         ]])
         try await write(["method": "initialized", "params": [:]])
     }
@@ -102,12 +116,19 @@ public actor RPCClient {
         let message = try JSONDecoder().decode(JSON.self, from: bytes)
         if let method = message["method"].string {
             let id = message["id"]
-            let event: RPCEvent = id == .null
-                ? .notification(method, message["params"])
-                : .request(id, method, message["params"])
-            if case .dropped = writer.yield(event) {
-                stop("Codex 事件队列已满，正在重新同步。")
+            let params = message["params"]
+            if id == .null, method == "item/agentMessage/delta" || method == "item/commandExecution/outputDelta",
+               var fields = params.object, let delta = fields.removeValue(forKey: "delta")?.string,
+               fields["threadId"]?.string != nil, fields["itemId"]?.string != nil {
+                collectOutput(method, fields: fields, delta: delta)
+                return
             }
+            flushOutput()
+            guard !stopped else { return }
+            let event: RPCEvent = id == .null
+                ? .notification(method, params)
+                : .request(id, method, params)
+            publish(event)
         } else if let id = message["id"].integer {
             if let error = message["error"].object {
                 fail(id, ClientError.remote(error["code"]?.integer ?? -1, error["message"]?.string ?? "Codex 请求失败。"))
@@ -115,6 +136,35 @@ public actor RPCClient {
                 request.timeout.cancel()
                 request.reply.resume(returning: message["result"])
             }
+        }
+    }
+
+    private func collectOutput(_ method: String, fields: [String: JSON], delta: String) {
+        if output?.method != method || output?.fields != fields {
+            flushOutput()
+            guard !stopped else { return }
+            output = Output(method: method, fields: fields, text: "")
+            outputTimer = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(40)) } catch { return }
+                guard !Task.isCancelled else { return }
+                await self?.flushOutput()
+            }
+        }
+        output?.text += delta
+        if (output?.text.utf8.count ?? 0) >= 64 * 1024 { flushOutput() }
+    }
+
+    private func flushOutput() {
+        outputTimer?.cancel()
+        outputTimer = nil
+        guard let buffered = output else { return }
+        output = nil
+        publish(buffered.event)
+    }
+
+    private func publish(_ event: RPCEvent) {
+        if case .dropped = writer.yield(event) {
+            stop("Codex 事件队列已满，正在重新同步。")
         }
     }
 
@@ -127,6 +177,7 @@ public actor RPCClient {
     private func stop(_ reason: String) {
         guard !stopped else { return }
         stopped = true
+        flushOutput()
         reader?.cancel()
         reader = nil
         transport.close()

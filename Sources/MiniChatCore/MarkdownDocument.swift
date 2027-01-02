@@ -1,6 +1,6 @@
 import Foundation
 
-public struct MarkdownDocument {
+public struct MarkdownDocument: Sendable {
     public enum InlineContent {
         case text(AttributedString)
         case image(ConversationImage)
@@ -12,8 +12,8 @@ public struct MarkdownDocument {
         case file(URL)
     }
 
-    public struct Block {
-        public enum Content {
+    public struct Block: Sendable {
+        public enum Content: Sendable {
             case paragraph(AttributedString)
             case heading(Int, AttributedString)
             case code(String?, String)
@@ -27,7 +27,7 @@ public struct MarkdownDocument {
         public let marker: String?
     }
 
-    public struct Table {
+    public struct Table: Sendable {
         public let columns: [PresentationIntent.TableColumn]
         public var rows: [[AttributedString]]
     }

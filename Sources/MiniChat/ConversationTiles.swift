@@ -1,9 +1,14 @@
+import CoreTransferable
 import MiniChatCore
+import UniformTypeIdentifiers
 import SwiftUI
 
 struct ConversationTiles<Content: View>: View {
     let layout: ConversationLayout
     let resize: (ConversationLayout.Divider, Double) -> Void
+    let primaryLayout: Bool
+    let expanded: Bool
+    let drop: (String, ConversationLayout.Pane.ID) -> Bool
     @ViewBuilder let content: (ConversationLayout.Pane) -> Content
     @GestureState private var dragging: DraggedDivider?
     @StateObject private var hover = DividerHover()
@@ -15,16 +20,31 @@ struct ConversationTiles<Content: View>: View {
 
     var body: some View {
         GeometryReader { space in
-            let geometry = TileGeometry(count: layout.panes.count, size: space.size, fraction: fraction)
+            let panes = layout.panes
+            let primary = panes.firstIndex { $0.id == layout.focusedPaneID } ?? 0
+            let geometry = TileGeometry(count: panes.count, size: space.size, primary: primaryLayout ? primary : nil,
+                                        fraction: fraction)
             ZStack(alignment: .topLeading) {
-                ForEach(Array(zip(layout.panes, geometry.cells)), id: \.0.id) { pane, cell in
+                ForEach(Array(zip(panes, geometry.cells)), id: \.0.id) { pane, cell in
+                    let active = pane.id == layout.focusedPaneID
+                    let frame = expanded && active ? CGRect(origin: .zero, size: space.size) : cell
                     content(pane)
-                        .frame(width: cell.width, height: cell.height)
+                        .frame(width: frame.width, height: frame.height)
                         .clipped()
-                        .offset(x: cell.minX, y: cell.minY)
+                        .opacity(expanded && !active ? 0 : 1)
+                        .accessibilityHidden(expanded && !active)
+                        .allowsHitTesting(!expanded || active)
+                        .offset(x: frame.minX, y: frame.minY)
+                        .zIndex(expanded && active ? 1 : 0)
+                        .dropDestination(for: PaneDrag.self) { values, _ in
+                            guard let value = values.first else { return false }
+                            return drop(value.thread, pane.id)
+                        }
                 }
-                ForEach(geometry.dividers) { divider in
-                    handle(divider, size: space.size)
+                if !expanded {
+                    ForEach(geometry.dividers) { divider in
+                        handle(divider, size: space.size)
+                    }
                 }
             }
             .frame(width: space.size.width, height: space.size.height, alignment: .topLeading)
@@ -110,7 +130,23 @@ private struct TileGeometry {
     let cells: [CGRect]
     let dividers: [Handle]
 
-    init(count: Int, size: CGSize, fraction: (Divider) -> CGFloat) {
+    init(count: Int, size: CGSize, primary: Int?, fraction: (Divider) -> CGFloat) {
+        if let primary, count > 1 {
+            let gap = min(4, size.width)
+            let mainWidth = (size.width - gap) * 0.7
+            let sideHeight = max(0, (size.height - CGFloat(count - 2) * 4) / CGFloat(count - 1))
+            var row = 0
+            cells = (0..<count).map { index in
+                if index == primary {
+                    return CGRect(x: 0, y: 0, width: mainWidth, height: size.height)
+                }
+                defer { row += 1 }
+                return CGRect(x: mainWidth + gap, y: CGFloat(row) * (sideHeight + 4),
+                              width: size.width - mainWidth - gap, height: sideHeight)
+            }
+            dividers = []
+            return
+        }
         let twoRows = count > 2 || (count == 2 && size.width < 475)
         let gapX = min(4, size.width)
         let gapY = min(4, size.height)
@@ -144,5 +180,13 @@ private struct TileGeometry {
     private static func split(_ available: CGFloat, at fraction: CGFloat, minimum: CGFloat) -> CGFloat {
         let lower = min(minimum, available / 2)
         return min(available - lower, max(lower, available * fraction))
+    }
+}
+
+struct PaneDrag: Codable, Transferable {
+    let thread: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "local.minichat.conversation"))
     }
 }
